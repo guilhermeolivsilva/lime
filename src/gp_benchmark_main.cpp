@@ -138,19 +138,13 @@ int main( int argc, char** argv )
   // hint: place input 2 (carry-in) in DCC[1] for SIMDRAM
   // cell_type_idx: 0=Constant, 1=T, 2=DCC, 3=D
   // input_hint hints[] = { { .input_index = 2, .cell_type_idx = 2, .cell_index = 1 }};
-  // input_hint hints[] = { { 2, 2, 1 }  };
-  
+  input_hint hints[] = { { 2, 2, 1 }  };
   // D[1] pre-copied into T[0], T[1], T[2]
-  input_hint hints[] = {
-      { 1, 1, 0 },  // input 1 → T[0]
-      { 1, 1, 1 },  // input 1 → T[1]
-      { 1, 1, 2 },  // input 1 → T[2]
-  };
 
   if ( arch == "simdram" )
   {
     settings.hints = hints;
-    settings.num_hints = 3;
+    settings.num_hints = 1;
   }
 
   compiler_statistics stat;

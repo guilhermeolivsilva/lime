@@ -41,7 +41,7 @@ pub enum CandidateSelection {
 pub struct CompilationParameters<CT: CellType, G, C: OperationCost<CT>> {
     pub arch: Rc<ArchitectureMeta<CT>>,
     pub network: Network<G>,
-    pub input_cells: Vec<Vec<Cell<CT>>>,
+    pub input_cells: Vec<Cell<CT>>,
     pub cost: C,
     pub mode: CompilationMode,
     pub candidate_selection: CandidateSelection,
