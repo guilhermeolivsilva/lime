@@ -111,10 +111,12 @@ impl FunctionEvaluation {
     }
     pub fn hint_id(&self, inverted: bool) -> Option<BoolHint> {
         if self.count() == self.arity {
-            if let Some(id_inverted) = self.id_inverted()
-                && id_inverted == inverted
-            {
-                Some(BoolHint::Any)
+            if let Some(id_inverted) = self.id_inverted() {
+                if id_inverted == inverted {
+                    Some(BoolHint::Any)
+                } else {
+                    None
+                }
             } else {
                 None
             }

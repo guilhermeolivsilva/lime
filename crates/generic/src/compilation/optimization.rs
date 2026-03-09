@@ -21,20 +21,21 @@ pub fn optimize_outputs<CT: CellType>(program: &mut Program<CT>) {
 
             // allow RC(<src>) -> (<dst1>); RC(<src>) -> (<dst2>) to be merged to
             // RC(<src>) -> (<dst1>, <dst2>)
-            if source_instr_i == source_op_instr.len() - 1
-                && let Operation::Copy {
+            if source_instr_i == source_op_instr.len() - 1 {
+                if let Operation::Copy {
                     from,
                     computes_from_inverted,
                     ..
                 } = source_op
-            {
-                if *from == CT::constant(true) {
-                    // normalize to false
-                    output_cells
-                        .entry(CT::constant(false))
-                        .or_insert(!*computes_from_inverted);
-                } else {
-                    output_cells.entry(*from).or_insert(*computes_from_inverted);
+                {
+                    if *from == CT::constant(true) {
+                        // normalize to false
+                        output_cells
+                            .entry(CT::constant(false))
+                            .or_insert(!*computes_from_inverted);
+                    } else {
+                        output_cells.entry(*from).or_insert(*computes_from_inverted);
+                    }
                 }
             }
 

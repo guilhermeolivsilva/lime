@@ -45,6 +45,12 @@ extern "C"
     all,
     mig_based_compiler,
   };
+  struct input_hint
+  {
+    uint32_t input_index;
+    uint32_t cell_type_idx;
+    uint32_t cell_index;
+  };
   struct compiler_settings
   {
     rewriting_strategy rewriting;
@@ -52,6 +58,8 @@ extern "C"
     eggmock::receiver_ffi<bool> validator;
     compilation_mode mode;
     candidate_selection_mode candidate_selection;
+    input_hint const* hints = nullptr;
+    uint64_t num_hints = 0;
   };
 }
 

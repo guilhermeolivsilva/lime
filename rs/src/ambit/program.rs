@@ -216,12 +216,12 @@ impl<'a> ProgramState<'a> {
     /// **ALWAYS** call this before inserting the actual instruction, otherwise the spill code will
     /// spill the wrong value
     fn set_signal(&mut self, address: SingleRowAddress, signal: Signal) {
-        if let Some(previous_signal) = self.rows.set_signal(address, signal)
-            && !self.rows.contains_id(previous_signal.node_id())
-        {
-            let spill_id = self.rows.add_spill(previous_signal);
-            self.instructions
-                .push(Instruction::AAP(address.into(), Address::Spill(spill_id)));
+        if let Some(previous_signal) = self.rows.set_signal(address, signal) {
+            if !self.rows.contains_id(previous_signal.node_id()) {
+                let spill_id = self.rows.add_spill(previous_signal);
+                self.instructions
+                    .push(Instruction::AAP(address.into(), Address::Spill(spill_id)));
+            }
         }
     }
 

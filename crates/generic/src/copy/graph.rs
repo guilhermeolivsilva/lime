@@ -192,37 +192,40 @@ impl<CT: CellType> CopyGraph<CT> {
     {
         let inverted = edge.inverted as usize;
         let from_typenode = self.nodes.0.entry(from.cell_type()).or_default();
-        if let CellPat::Cell(_) = from
-            && let Some(to_typenode) = from_typenode.value.0.get(&to.cell_type())
-        {
-            // if from's parent already points to the target's parent with a smaller cost we do
-            // not need this
-            if let Some(existing_edge) = &to_typenode.value[inverted]
-                && edge.cost >= existing_edge.cost
-            {
-                return;
-            }
-            // if from's parent already points to the target with a smaller cost we do not need
-            // this
-            if let CellPat::Cell(to_cell) = to
-                && let Some(existing_edge) = to_typenode
-                    .children
-                    .get(&to_cell.index())
-                    .and_then(|edges| edges[inverted].as_ref())
-                && edge.cost >= existing_edge.cost
-            {
-                return;
+        if let CellPat::Cell(_) = from {
+            if let Some(to_typenode) = from_typenode.value.0.get(&to.cell_type()) {
+                // if from's parent already points to the target's parent with a smaller cost we do
+                // not need this
+                if let Some(existing_edge) = &to_typenode.value[inverted] {
+                    if edge.cost >= existing_edge.cost {
+                        return;
+                    }
+                }
+                // if from's parent already points to the target with a smaller cost we do not need
+                // this
+                if let CellPat::Cell(to_cell) = to {
+                    if let Some(existing_edge) = to_typenode
+                        .children
+                        .get(&to_cell.index())
+                        .and_then(|edges| edges[inverted].as_ref())
+                    {
+                        if edge.cost >= existing_edge.cost {
+                            return;
+                        }
+                    }
+                }
             }
         }
         let from_edges = from_typenode.value_or_default(from.index());
         let to_typenode = from_edges.0.entry(to.cell_type()).or_default();
 
         // if from already points to the target's parent with a smaller cost we do not need this
-        if let CellPat::Cell(_) = to
-            && let Some(existing_edge) = &to_typenode.value[inverted]
-            && edge.cost >= existing_edge.cost
-        {
-            return;
+        if let CellPat::Cell(_) = to {
+            if let Some(existing_edge) = &to_typenode.value[inverted] {
+                if edge.cost >= existing_edge.cost {
+                    return;
+                }
+            }
         }
 
         // insert the new edge
@@ -245,10 +248,10 @@ impl<CT: CellType> CopyGraph<CT> {
         let check_retain = move |edges: &mut [Option<Edge<CT>>; 2]| -> bool {
             // does it have an edge and if yes, is it cheaper? if not, remove it
             let opt_edge = &mut edges[inverted];
-            if let Some(edge) = opt_edge
-                && edge.cost >= edge_cost
-            {
-                *opt_edge = None;
+            if let Some(edge) = opt_edge {
+                if edge.cost >= edge_cost {
+                    *opt_edge = None;
+                }
             }
             // remove from map if candidate has no more associated edges
             edges.iter().any(|opt| opt.is_some())

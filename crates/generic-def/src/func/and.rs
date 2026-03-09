@@ -20,10 +20,12 @@ impl EvaluationMethods for AndEval {
     fn hint(&self, arity: usize, target: bool) -> Option<BoolHint> {
         if target {
             // target is true -> all operands have to be true
-            if let Some(value) = self.value
-                && value
-            {
-                Some(BoolHint::Require(target))
+            if let Some(value) = self.value {
+                if value {
+                    Some(BoolHint::Require(target))
+                } else {
+                    None
+                }
             } else {
                 None
             }

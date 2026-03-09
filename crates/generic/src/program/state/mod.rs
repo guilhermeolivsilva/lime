@@ -63,7 +63,17 @@ impl<'a, CT: CellType, G: Gate> State<'a, CT, G> {
             program: Default::default(),
             cells,
             candidates,
-            uses: Uses::new(params.network.leaves().iter().copied()),
+            uses: Uses::new(params.network.leaves().iter().copied().filter(|&leaf_id| {
+                // Only suppress use-count freeing for inputs in unbounded cell types (D).
+                // Inputs placed in bounded cells (T, DCC) via hints must be freed when
+                // all their uses are consumed so that the cell becomes available as scratch.
+                let suppress = match network.node(leaf_id) {
+                        Node::Input(i) => params.input_cells[*i as usize].typ().count().is_none(),
+                        _ => true,
+                    };
+                eprintln!("leaf {leaf_id:?}: suppress_freeing={suppress}");
+                suppress
+            })),
             network,
             output_ids,
         }
@@ -190,37 +200,37 @@ impl<'a, CT: CellType, G: Gate> CellStates<CT> for StateSavepoint<'a, CT, G> {
     fn set<Sig: Into<Option<Signal>>>(&mut self, cell: Cell<CT>, signal: Sig) -> Option<Signal> {
         let signal = signal.into();
         let previous = self.cells.set(cell, signal);
-        if let Some(signal) = signal
-            && self.candidates.remove(signal.node_id())
-        {
-            // we did just compute a new candidate, check if that gave us new candidates
-            for fanout_id in self
-                .network
-                .node_outputs(signal.node_id())
-                .iter()
-                .map(Signal::node_id)
-            {
-                let fanout = self.network.node(fanout_id);
-                if fanout
+        if let Some(signal) = signal {
+            if self.candidates.remove(signal.node_id()) {
+                // we did just compute a new candidate, check if that gave us new candidates
+                for fanout_id in self
+                    .network
+                    .node_outputs(signal.node_id())
+                    .iter()
+                    .map(Signal::node_id)
+                {
+                    let fanout = self.network.node(fanout_id);
+                    if fanout
+                        .inputs()
+                        .iter()
+                        .all(|fanin| self.cells.contains_id(fanin.node_id()))
+                    {
+                        self.candidates.add(fanout_id);
+                    }
+                }
+                for id in self
+                    .network
+                    .node(signal.node_id())
                     .inputs()
                     .iter()
-                    .all(|fanin| self.cells.contains_id(fanin.node_id()))
+                    .map(|signal| signal.node_id())
+                    .unique()
                 {
-                    self.candidates.add(fanout_id);
-                }
-            }
-            for id in self
-                .network
-                .node(signal.node_id())
-                .inputs()
-                .iter()
-                .map(|signal| signal.node_id())
-                .unique()
-            {
-                if self.uses.increment(id) >= self.network.node_output_ids(id).len()
-                    && !self.output_ids.contains(&id)
-                {
-                    self.cells.clear_all_by_id(id);
+                    if self.uses.increment(id) >= self.network.node_output_ids(id).len()
+                        && !self.output_ids.contains(&id)
+                    {
+                        self.cells.clear_all_by_id(id);
+                    }
                 }
             }
         }

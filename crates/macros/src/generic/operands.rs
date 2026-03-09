@@ -26,13 +26,13 @@ impl NamedOperands {
                     for element in tuples {
                         match element {
                             OperandTuplesElement::Tuple(tuple) => {
-                                if let Some(arity) = arity
-                                    && tuple.value.len() != arity
-                                {
-                                    return Err(Error::new(
-                                        tuple.paren.span.join(),
-                                        "tuple does not match arity with previous tuples",
-                                    ));
+                                if let Some(arity) = arity {
+                                    if tuple.value.len() != arity {
+                                        return Err(Error::new(
+                                            tuple.paren.span.join(),
+                                            "tuple does not match arity with previous tuples",
+                                        ));
+                                    }
                                 }
                                 arity = Some(tuple.value.len());
                                 vec.push(TuplePat::new(

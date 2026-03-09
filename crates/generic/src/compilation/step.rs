@@ -46,10 +46,10 @@ impl<CT: CellType, G: Gate, C: OperationCost<CT>, CS: CandidateSelector> StepFn<
                 if instruction.function.gate.gate_function() != Some(candidate_gate.function()) {
                     continue;
                 }
-                if let Some(arity) = instruction.arity()
-                    && arity != candidate_gate.inputs().len()
-                {
-                    continue;
+                if let Some(arity) = instruction.arity() {
+                    if arity != candidate_gate.inputs().len() {
+                        continue;
+                    }
                 }
                 match &instruction.input {
                     TuplesDef::Tuples(tuples) => {
@@ -114,7 +114,7 @@ fn perform_operation<'v, V: ProgramVersion>(
     params: &CompilationParameters<V::CT, V::G, V::C>,
 ) -> Option<impl ProgramVersion<CT = V::CT, G = V::G, C = V::C> + 'v> {
     let mut used_cells = FxHashSet::default();
-
+    
     // == place inputs
     let inputs = place_signals(
         input,
@@ -129,7 +129,8 @@ fn perform_operation<'v, V: ProgramVersion>(
         inputs,
         outputs: Vec::new(),
     };
-
+    eprintln!("=== signals {signals:?}");
+    eprintln!("=== Used Cells {used_cells:?}");
     if !params.disjunct_input_output {
         used_cells.clear();
     }
@@ -213,6 +214,7 @@ fn spill_necessary<V: ProgramVersion>(version: &mut V, instruction: &Instruction
             continue;
         };
         if version.is_last_use(signal.node_id()) {
+            eprintln!("=== is_last_use {:?}", signal);
             continue;
         }
         if !version
@@ -391,6 +393,10 @@ fn position_signals<V: ProgramVersion>(
             // - the value does not exist somewhere and
             // - we will need it again later and
             // then we will most likely need to spill it
+            let in_bounded_cell = version
+                .state()
+                .cells_with_id(signal.node_id())
+                .any(|(cell, _)| cell.typ().count().is_some());
             if matrix[(operand_idx, signal_idx)] == 0.0
                 && version
                     .state()
@@ -398,6 +404,7 @@ fn position_signals<V: ProgramVersion>(
                     .nth(1)
                     .is_none()
                 && !version.is_last_use(signal.node_id())
+                && !in_bounded_cell
             {
                 matrix[(operand_idx, signal_idx)] += spilling_costs[operand_idx];
             }

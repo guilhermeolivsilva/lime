@@ -59,6 +59,24 @@ std::optional<ntk_t> get_ntk( std::string const& key )
     return read_ntk<ntk_t>( key );
   }
 
+    // Half adder + Full adder
+  if ( key == "hafa" )
+  {
+    ntk_t ntk;
+    const auto a0 = ntk.create_pi();
+    const auto b0 = ntk.create_pi();
+    const auto [s0, c0] = mockturtle::half_adder( ntk, a0, b0 );
+    
+    const auto a1 = ntk.create_pi();
+    const auto b1 = ntk.create_pi();
+    const auto [s1, c1] = mockturtle::full_adder( ntk, a1, b1, c0 );
+
+    ntk.create_po( s0 );
+    ntk.create_po( s1 );
+    //ntk.create_po( c1 );
+    return ntk;
+  }
+
   // Full adder
   if ( key == "fa" )
   {

@@ -36,11 +36,16 @@ async fn main() {
         let entries = entries.clone();
         handles.push(tokio::task::spawn(async move {
             while let Some(benchmark) = { benchmarks.lock().unwrap().pop() } {
-                let result = if let Some(result) = entries.lock().unwrap().get(&benchmark)
-                    && matches!(result.result, Err(FailReason::Timeout))
-                    && false
-                {
-                    result.clone()
+                let previous_result = {
+                    let entries = entries.lock().unwrap();
+                    entries.get(&benchmark).cloned()
+                };
+                let result = if let Some(result) = previous_result {
+                    if matches!(result.result, Err(FailReason::Timeout)) && false {
+                        result
+                    } else {
+                        run_benchmark("../build/lime_gp_benchmark", &benchmark, timeout).await
+                    }
                 } else {
                     run_benchmark("../build/lime_gp_benchmark", &benchmark, timeout).await
                 };

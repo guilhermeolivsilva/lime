@@ -24,6 +24,7 @@ int run_benchmark(
   auto t_preoptimize = std::chrono::high_resolution_clock::now() - t_start;
   std::cerr << "preoptimize done" << std::endl;
   settings.validator = new_validator<ntk_t>( ntk );
+
   compiler_statistics stat = eggmock::send_ntk( ntk, eggmock::receiver( compile( settings ) ) );
   std::cerr << "done" << std::endl;
 
@@ -133,6 +134,24 @@ int main( int argc, char** argv )
   }
 
   settings.rewriting_size_factor = std::stoull( rewriting_size_factor_str );
+
+  // hint: place input 2 (carry-in) in DCC[1] for SIMDRAM
+  // cell_type_idx: 0=Constant, 1=T, 2=DCC, 3=D
+  // input_hint hints[] = { { .input_index = 2, .cell_type_idx = 2, .cell_index = 1 }};
+  // input_hint hints[] = { { 2, 2, 1 }  };
+  
+  // D[1] pre-copied into T[0], T[1], T[2]
+  input_hint hints[] = {
+      { 1, 1, 0 },  // input 1 → T[0]
+      { 1, 1, 1 },  // input 1 → T[1]
+      { 1, 1, 2 },  // input 1 → T[2]
+  };
+
+  if ( arch == "simdram" )
+  {
+    settings.hints = hints;
+    settings.num_hints = 3;
+  }
 
   compiler_statistics stat;
   if ( arch == "imply" )

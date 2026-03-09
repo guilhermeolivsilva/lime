@@ -48,12 +48,21 @@ pub struct CompilerStatistics {
 }
 
 #[repr(C)]
+pub struct InputHint {
+    pub input_index: u32,
+    pub cell_type_idx: u32,
+    pub cell_index: u32,
+}
+
+#[repr(C)]
 pub struct CompilerSettings {
     pub rewriting: RewritingStrategy,
     pub rewriting_size_factor: u64,
     pub validator: ReceiverFFI<'static, bool>,
     pub mode: CompilationMode,
     pub candidate_selector: CandidateSelection,
+    pub hints: *const InputHint,
+    pub num_hints: u64,
 }
 
 pub fn generic_compiler_entrypoint<CT: CellType, C: OperationCost<CT>>(
@@ -76,7 +85,14 @@ pub fn generic_compiler_entrypoint<CT: CellType, C: OperationCost<CT>>(
         disjunct_input_output,
     )
     .map(move |(ntk, rewriting_statistics)| {
-        let input_cells = get_input_cells(&arch, &ntk);
+        let hints = if settings.num_hints > 0 {
+            unsafe { std::slice::from_raw_parts(settings.hints, settings.num_hints as usize) }
+        } else {
+            &[]
+        };
+        let input_cells = get_input_cells(&arch, &ntk, hints);
+        eprintln!("=== input cells: {:?}", input_cells);
+
         // add false node to match mockturtle network count if unchanged
         let ntk_size = ntk.size() as u64 + (!ntk.contains(&Node::False)) as u64;
         let t_compile = Instant::now();
@@ -126,6 +142,7 @@ pub fn generic_compiler_entrypoint<CT: CellType, C: OperationCost<CT>>(
 fn get_input_cells<CT: CellType, G: Gate>(
     arch: &Architecture<CT>,
     ntk: &Network<G>,
+    hints: &[InputHint],
 ) -> Vec<Cell<CT>> {
     let input_ct = arch
         .types()
@@ -135,6 +152,21 @@ fn get_input_cells<CT: CellType, G: Gate>(
     ntk.inputs()
         .iter()
         .enumerate()
-        .map(|(i, _)| Cell::new(*input_ct, i as u32))
+        .map(|(i, _)| {
+            hints
+                .iter()
+                .find(|h| h.input_index == i as u32)
+                .map(|h| {
+                    let typ = arch.types().get(h.cell_type_idx as usize).unwrap_or_else(|| {
+                        panic!(
+                            "hint cell_type_idx {} out of range (architecture has {} cell types)",
+                            h.cell_type_idx,
+                            arch.types().len()
+                        )
+                    });
+                    Cell::new(*typ, h.cell_index)
+                })
+                .unwrap_or_else(|| Cell::new(*input_ct, i as u32))
+        })
         .collect_vec()
 }

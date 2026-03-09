@@ -192,10 +192,10 @@ fn find_path<'g, CT: CellType, S, F: Into<CellPat<CT>>>(
         }
         for (via, next) in neighbours_of_node(graph, node, forbidden) {
             let next_cost = via.add_cost_to(cost);
-            if let Some((_, prev_cost)) = &result
-                && *prev_cost < cost
-            {
-                continue;
+            if let Some((_, prev_cost)) = &result {
+                if *prev_cost < cost {
+                    continue;
+                }
             }
             if new_cheaper(next, next_cost) {
                 visit_next.push(Reverse(OrdFirst(next_cost, next)));

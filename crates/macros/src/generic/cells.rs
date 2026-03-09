@@ -78,13 +78,13 @@ impl Cells {
                          }|
                          -> Result<CellIndex> {
                             let index = index_lit.base10_parse()?;
-                            if let Some(count) = arity
-                                && index >= count
-                            {
-                                return Err(Error::new(
-                                    index_lit.span(),
-                                    "cell index out of bounds for this type",
-                                ));
+                            if let Some(count) = arity {
+                                if index >= count {
+                                    return Err(Error::new(
+                                        index_lit.span(),
+                                        "cell index out of bounds for this type",
+                                    ));
+                                }
                             }
                             Ok(index)
                         },
