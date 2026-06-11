@@ -55,6 +55,13 @@ pub struct InputHint {
 }
 
 #[repr(C)]
+pub struct OutputHint {
+    pub output_index: u32,
+    pub cell_type_idx: u32,
+    pub cell_index: u32,
+}
+
+#[repr(C)]
 pub struct CompilerSettings {
     pub rewriting: RewritingStrategy,
     pub rewriting_size_factor: u64,
@@ -63,6 +70,8 @@ pub struct CompilerSettings {
     pub candidate_selector: CandidateSelection,
     pub hints: *const InputHint,
     pub num_hints: u64,
+    pub output_hints: *const OutputHint,
+    pub num_output_hints: u64,
 }
 
 pub fn generic_compiler_entrypoint<CT: CellType, C: OperationCost<CT>>(
@@ -90,8 +99,17 @@ pub fn generic_compiler_entrypoint<CT: CellType, C: OperationCost<CT>>(
         } else {
             &[]
         };
+        let output_hints = if settings.num_output_hints > 0 {
+            unsafe {
+                std::slice::from_raw_parts(settings.output_hints, settings.num_output_hints as usize)
+            }
+        } else {
+            &[]
+        };
         let input_cells = get_input_cells(&arch, &ntk, hints);
         eprintln!("=== input cells: {:?}", input_cells);
+        let output_cells = get_output_cells(&arch, &ntk, output_hints);
+        eprintln!("=== pinned output cells: {:?}", output_cells);
 
         // add false node to match mockturtle network count if unchanged
         let ntk_size = ntk.size() as u64 + (!ntk.contains(&Node::False)) as u64;
@@ -100,6 +118,7 @@ pub fn generic_compiler_entrypoint<CT: CellType, C: OperationCost<CT>>(
             arch,
             cost: cost.clone(),
             input_cells: input_cells.clone(),
+            output_cells,
             network: ntk,
             mode: settings.mode,
             candidate_selection: settings.candidate_selector,
@@ -137,6 +156,32 @@ pub fn generic_compiler_entrypoint<CT: CellType, C: OperationCost<CT>>(
             validation_success,
         }
     })
+}
+
+fn get_output_cells<CT: CellType, G: Gate>(
+    arch: &Architecture<CT>,
+    ntk: &Network<G>,
+    hints: &[OutputHint],
+) -> Vec<Option<Cell<CT>>> {
+    ntk.outputs()
+        .iter()
+        .enumerate()
+        .map(|(i, _)| {
+            hints
+                .iter()
+                .find(|h| h.output_index == i as u32)
+                .map(|h| {
+                    let typ = arch.types().get(h.cell_type_idx as usize).unwrap_or_else(|| {
+                        panic!(
+                            "hint cell_type_idx {} out of range (architecture has {} cell types)",
+                            h.cell_type_idx,
+                            arch.types().len()
+                        )
+                    });
+                    Cell::new(*typ, h.cell_index)
+                })
+        })
+        .collect_vec()
 }
 
 fn get_input_cells<CT: CellType, G: Gate>(

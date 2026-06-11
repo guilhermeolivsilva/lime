@@ -1,7 +1,7 @@
 RC(C[0]) -> (DCC[1])
 Loop: 
-    RC(D[0]) -> (!DCC[0], T[0])
     RC(D[1]) -> (T[0], T[1], T[2])
+    RC(D[0]) -> (!DCC[0], T[0])
     RC(DCC[1]) -> (T[3])
     TRA(DCC[1], T[0], T[2]) 
     TRA(DCC[0], T[1], T[3])

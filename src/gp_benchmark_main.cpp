@@ -147,6 +147,15 @@ int main( int argc, char** argv )
     settings.num_hints = 1;
   }
 
+  // pin output 1 (carry-out) to DCC[1] as well: together with the input hint the
+  // carry is loop-resident in DCC[1] (carry-in read from it, carry-out left in it)
+  output_hint out_hints[] = { { 1, 2, 1 } };
+  if ( arch == "simdram" && benchmark == "fa" )
+  {
+    settings.output_hints = out_hints;
+    settings.num_output_hints = 1;
+  }
+
   compiler_statistics stat;
   if ( arch == "imply" )
   {

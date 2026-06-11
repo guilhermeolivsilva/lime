@@ -1,5 +1,7 @@
 use std::f64;
 
+use either::Either;
+use itertools::Itertools;
 use lime_generic_def::{
     Cell, CellPat, CellType, PatBase, Pats,
     set::{AllOrNone, Set},
@@ -8,7 +10,7 @@ use ordered_float::OrderedFloat;
 use rustc_hash::FxHashSet;
 
 use crate::{
-    copy::{INode, start_operations},
+    copy::{CopyGraph, INode, graph::Edge, start_operations},
     cost::Cost,
     program::{
         ProgramVersion,
@@ -16,6 +18,93 @@ use crate::{
     },
     utils::Mean,
 };
+
+/// A possible single-copy spill of a value to `to_cell`.
+pub struct SpillOption<'g, CT> {
+    edge: &'g Edge<CT>,
+    pub to_cell: Cell<CT>,
+    pub cost: Cost,
+}
+
+/// Enumerates the possible single-copy spill targets for the value in `from_cell`,
+/// cheapest first. Cells in `not` are excluded. For unbounded cell types only one
+/// representative free cell is returned (free cells of such a type are
+/// interchangeable), while for bounded types every free cell is enumerated, since
+/// the concrete choice can matter for later operand placements.
+pub fn spill_target_options<'g, CT: CellType>(
+    copy_graph: &'g CopyGraph<CT>,
+    state: &impl CellStates<CT>,
+    from_cell: Cell<CT>,
+    not: &impl Set<Cell<CT>>,
+) -> Vec<SpillOption<'g, CT>> {
+    let mut options = start_operations(
+        copy_graph,
+        INode {
+            node: CellPat::Cell(from_cell),
+            invert: false,
+            jumped_from: Some(CellPat::Cell(from_cell)),
+        },
+        &FxHashSet::default(),
+    )
+    .flat_map(|(edge, to_node)| {
+        let cells = match to_node.node {
+            CellPat::Type(typ) => {
+                let free = state.free_cells(typ);
+                let candidates = free
+                    .iter()
+                    .filter(|idx| !not.contains(&Cell::new(typ, *idx)));
+                if typ.count().is_none() {
+                    Either::Left(candidates.take(1))
+                } else {
+                    Either::Right(candidates)
+                }
+                .map(|idx| Cell::new(typ, idx))
+                .collect_vec()
+            }
+            CellPat::Cell(cell) => {
+                if !not.contains(&cell) && state.free_cells(cell.typ()).contains(cell.index()) {
+                    vec![cell]
+                } else {
+                    Vec::new()
+                }
+            }
+        };
+        cells.into_iter().map(move |cell| SpillOption {
+            edge,
+            to_cell: cell,
+            cost: edge.cost,
+        })
+    })
+    .collect_vec();
+    options.sort_by(|a, b| a.cost.cmp(&b.cost));
+    let mut seen = FxHashSet::default();
+    options.retain(|option| seen.insert((option.to_cell, option.edge.inverted)));
+    options
+}
+
+/// Performs the spill described by `option`, moving the value out of `from_cell`.
+pub fn apply_spill_option<V: ProgramVersion + ?Sized>(
+    version: &mut V,
+    from_cell: Cell<V::CT>,
+    option: &SpillOption<'_, V::CT>,
+) {
+    let Some(signal) = version.state().cell(from_cell) else {
+        return;
+    };
+    version
+        .state_mut()
+        .set(option.to_cell, signal ^ option.edge.inverted);
+    let operation = Operation::Copy {
+        from: from_cell,
+        to: option.to_cell,
+        inverted: option.edge.inverted,
+        instructions: option.edge.instantiate(from_cell, option.to_cell).collect(),
+        spill: true,
+        computes_from_inverted: option.edge.computes_from_inverted,
+    };
+    version.state_mut().set(from_cell, None);
+    version.append(operation);
+}
 
 pub fn spill_if_necessary<V: ProgramVersion + ?Sized>(version: &mut V, from_cell: Cell<V::CT>) {
     let Some(signal) = version.state().cell(from_cell) else {
@@ -38,59 +127,15 @@ pub fn force_spill<V: ProgramVersion + ?Sized>(
     from_cell: Cell<V::CT>,
     not: &impl Set<Cell<V::CT>>,
 ) {
-    let Some(signal) = version.state().cell(from_cell) else {
+    if version.state().cell(from_cell).is_none() {
         return;
-    };
+    }
     let params = version.parameters().clone();
-    let (edge, to_cell) = start_operations(
-        &params.arch.copy_graph,
-        INode {
-            node: CellPat::Cell(from_cell),
-            invert: false,
-            jumped_from: Some(CellPat::Cell(from_cell)),
-        },
-        &FxHashSet::default(),
-    )
-    .filter_map(|(edge, to_node)| {
-        // attempt to find a free cell for the target node not in _not_
-        let cell = match to_node.node {
-            CellPat::Type(typ) => Cell::new(
-                typ,
-                version
-                    .state()
-                    .free_cells(typ)
-                    .iter()
-                    .find(|idx| !not.contains(&Cell::new(typ, *idx)))?,
-            ),
-            CellPat::Cell(cell) => {
-                if !not.contains(&cell)
-                    && version
-                        .state()
-                        .free_cells(cell.typ())
-                        .contains(cell.index())
-                {
-                    cell
-                } else {
-                    return None;
-                }
-            }
-        };
-        Some((edge, cell))
-    })
-    .min_by_key(|(edge, _)| &edge.cost)
-    .expect("a spill target should be available");
-
-    version.state_mut().set(to_cell, signal ^ edge.inverted);
-    let operation = Operation::Copy {
-        from: from_cell,
-        to: to_cell,
-        inverted: edge.inverted,
-        instructions: edge.instantiate(from_cell, to_cell).collect(),
-        spill: true,
-        computes_from_inverted: edge.computes_from_inverted,
-    };
-    version.state_mut().set(from_cell, None);
-    version.append(operation);
+    let options = spill_target_options(&params.arch.copy_graph, version.state(), from_cell, not);
+    let option = options
+        .first()
+        .expect("a spill target should be available");
+    apply_spill_option(version, from_cell, option);
 }
 
 fn estimate_spill_cost_cell_pat<V: ProgramVersion>(

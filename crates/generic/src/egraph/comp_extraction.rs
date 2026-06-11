@@ -42,6 +42,7 @@ impl<L: NetworkLanguage, A: Analysis<L>, CT: CellType, C: OperationCost<CT>> Opt
         let result = compile(CompilationParameters {
             arch: self.arch.clone(),
             input_cells: get_input_cells(&self.arch, &ntk, &[]),
+            output_cells: vec![None; ntk.outputs().len()],
             network: ntk,
             cost: self.cost.clone(),
             mode: self.mode,

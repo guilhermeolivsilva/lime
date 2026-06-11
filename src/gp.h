@@ -51,6 +51,15 @@ extern "C"
     uint32_t cell_type_idx;
     uint32_t cell_index;
   };
+  // pins a network output to a specific cell; pinning an output to the cell of
+  // an input expresses a loop-carried value (e.g. a carry residing in DCC[1]
+  // across loop iterations)
+  struct output_hint
+  {
+    uint32_t output_index;
+    uint32_t cell_type_idx;
+    uint32_t cell_index;
+  };
   struct compiler_settings
   {
     rewriting_strategy rewriting;
@@ -60,6 +69,8 @@ extern "C"
     candidate_selection_mode candidate_selection;
     input_hint const* hints = nullptr;
     uint64_t num_hints = 0;
+    output_hint const* output_hints = nullptr;
+    uint64_t num_output_hints = 0;
   };
 }
 

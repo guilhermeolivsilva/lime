@@ -6,7 +6,7 @@ use std::rc::Rc;
 
 use eggmock::{Gate, Network};
 use itertools::Itertools;
-use lime_generic_def::{Cell, CellPat, CellType, InputIndices, NaryPat, Pats};
+use lime_generic_def::{Cell, CellPat, CellType, InputIndices, Pats};
 use rustc_hash::FxHashSet;
 
 use crate::{
@@ -42,6 +42,12 @@ pub struct CompilationParameters<CT: CellType, G, C: OperationCost<CT>> {
     pub arch: Rc<ArchitectureMeta<CT>>,
     pub network: Network<G>,
     pub input_cells: Vec<Cell<CT>>,
+    /// Per network output an optional pinned cell the output value has to end up
+    /// in. Unpinned outputs are placed in cells of an unbounded cell type. Pinning
+    /// an output to the cell of an input expresses a loop-carried value (the cell
+    /// is read at the start and holds the output at the end, like a carry that
+    /// stays resident across loop iterations).
+    pub output_cells: Vec<Option<Cell<CT>>>,
     pub cost: C,
     pub mode: CompilationMode,
     pub candidate_selection: CandidateSelection,
@@ -140,7 +146,11 @@ fn exhaustive_search_recurse<CT: CellType, G: Gate, C: OperationCost<CT>>(
     step: &impl StepFn<CT, G, C>,
 ) {
     if state.candidates().is_empty() {
-        let result = finalize(&mut state, params).expect("output placement should be possible");
+        // output placement can fail (e.g. conflicting pinned outputs); such a
+        // branch is simply not a valid solution
+        let Some(result) = finalize(&mut state, params) else {
+            return;
+        };
         let cost = params.cost.program_cost(&result.program);
         if best
             .as_ref()
@@ -173,7 +183,7 @@ fn finalize<CT: CellType, G: Gate, C: OperationCost<CT>>(
     params: &Rc<CompilationParameters<CT, G, C>>,
 ) -> Option<CompilationResult<CT>> {
     let mut version = DummyProgramVersion::new(state, params);
-    let ops = NaryPat(Pats(
+    let unbounded = Pats(
         params
             .arch
             .types()
@@ -182,9 +192,21 @@ fn finalize<CT: CellType, G: Gate, C: OperationCost<CT>>(
             .map(|typ| CellPat::Type(*typ))
             .collect_vec()
             .into(),
-    ));
+    );
+    let output_pats = params
+        .network
+        .outputs()
+        .iter()
+        .enumerate()
+        .map(
+            |(i, _)| match params.output_cells.get(i).copied().flatten() {
+                Some(cell) => Pats::new(vec![CellPat::Cell(cell)]),
+                None => unbounded.clone(),
+            },
+        )
+        .collect_vec();
     let outputs = place_signals(
-        &ops,
+        &output_pats,
         InputIndices::None,
         params.network.outputs(),
         params,

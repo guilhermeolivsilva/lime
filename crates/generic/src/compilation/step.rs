@@ -14,7 +14,7 @@ use crate::{
     compilation::{StepFn, candidate_selection::CandidateSelector},
     copy::{
         copy_cost, copy_cost_with_path, perform_copy,
-        spilling::{estimate_spill_cost_operand_pats, force_spill},
+        spilling::{apply_spill_option, estimate_spill_cost_operand_pats, spill_target_options},
     },
     cost::{Cost, OperationCost},
     program::{
@@ -23,7 +23,7 @@ use crate::{
     },
 };
 
-use super::CompilationParameters;
+use super::{CompilationMode, CompilationParameters};
 
 pub struct DefaultStepFn<C: CandidateSelector>(pub C);
 
@@ -63,17 +63,14 @@ impl<CT: CellType, G: Gate, C: OperationCost<CT>, CS: CandidateSelector> StepFn<
                             ) else {
                                 continue;
                             };
-                            let mut version = version.branch();
-                            if let Some(version) = perform_operation(
+                            perform_operation(
                                 candidate_id,
-                                &mut version,
+                                &mut version.branch(),
                                 instruction,
                                 tuple.as_slice(),
                                 &signals,
                                 params,
-                            ) {
-                                version.consider();
-                            }
+                            );
                         }
                     }
                     TuplesDef::Nary(operands) => {
@@ -86,17 +83,14 @@ impl<CT: CellType, G: Gate, C: OperationCost<CT>, CS: CandidateSelector> StepFn<
                         ) else {
                             continue;
                         };
-                        let mut version = version.branch();
-                        if let Some(version) = perform_operation(
+                        perform_operation(
                             candidate_id,
-                            &mut version,
+                            &mut version.branch(),
                             instruction,
                             operands,
                             &signals,
                             params,
-                        ) {
-                            version.consider();
-                        }
+                        );
                     }
                 };
             }
@@ -104,26 +98,27 @@ impl<CT: CellType, G: Gate, C: OperationCost<CT>, CS: CandidateSelector> StepFn<
     }
 }
 
-#[must_use]
-fn perform_operation<'v, V: ProgramVersion>(
+fn perform_operation<V: ProgramVersion>(
     candidate_id: Id,
-    version: &'v mut V,
+    version: &mut V,
     instruction: &InstructionType<V::CT>,
     input: &(impl Index<usize, Output = Pats<CellPat<V::CT>>> + ?Sized),
     signals: &[Signal],
     params: &CompilationParameters<V::CT, V::G, V::C>,
-) -> Option<impl ProgramVersion<CT = V::CT, G = V::G, C = V::C> + 'v> {
+) {
     let mut used_cells = FxHashSet::default();
-    
+
     // == place inputs
-    let inputs = place_signals(
+    let Some(inputs) = place_signals(
         input,
         instruction.input_inverted,
         signals,
         params,
         version,
         &mut used_cells,
-    )?;
+    ) else {
+        return;
+    };
     let mut result = Instruction {
         typ: instruction.clone(),
         inputs,
@@ -141,16 +136,19 @@ fn perform_operation<'v, V: ProgramVersion>(
     } else {
         1
     };
-    let output = instruction
+    let Some(output) = instruction
         .outputs
         .iter()
         .filter(|output| output.arity().unwrap_or(min_outputs) >= min_outputs)
-        .min_by_key(|output| output.arity().unwrap_or(min_outputs))?;
+        .min_by_key(|output| output.arity().unwrap_or(min_outputs))
+    else {
+        return;
+    };
     let mut outputs = Vec::new();
     match output {
         TuplesDef::Nary(nary) => {
             for _ in 0..min_outputs {
-                let output = nary
+                let Some(output) = nary
                     .0
                     .iter()
                     .filter_map(|pat| {
@@ -161,13 +159,16 @@ fn perform_operation<'v, V: ProgramVersion>(
                             inverted: pat.inverted,
                         })
                     })
-                    .next()?;
+                    .next()
+                else {
+                    return;
+                };
                 used_cells.insert(output.cell);
                 outputs.push(output);
             }
         }
         TuplesDef::Tuples(tuples) => {
-            let (selected_tuple, _) = tuples
+            let Some((selected_tuple, _)) = tuples
                 .iter()
                 .map(|tuple| {
                     (
@@ -178,7 +179,10 @@ fn perform_operation<'v, V: ProgramVersion>(
                             .count(),
                     )
                 })
-                .min_by_key(|(_, count)| *count)?;
+                .min_by_key(|(_, count)| *count)
+            else {
+                return;
+            };
             for pats in selected_tuple.iter() {
                 let Some(output) = pats
                     .iter()
@@ -192,7 +196,7 @@ fn perform_operation<'v, V: ProgramVersion>(
                     })
                     .next()
                 else {
-                    return None; // should not happen
+                    return; // should not happen
                 };
                 used_cells.insert(output.cell);
                 outputs.push(output);
@@ -201,15 +205,64 @@ fn perform_operation<'v, V: ProgramVersion>(
     };
     result.outputs = outputs;
 
-    spill_necessary(version, &result);
-    apply_state(candidate_id, version, &result);
-    version.append(Operation::Candidate(result, candidate_id));
-    Some(version.branch())
+    // == spill values that the instruction would destroy but that are still needed
+    let write_cells = result.write_cells().collect::<FxHashSet<_>>();
+    let spill_cells = cells_needing_spill(version, &write_cells);
+
+    if spill_cells.is_empty() {
+        let mut version = version.branch();
+        apply_state(candidate_id, &mut version, &result);
+        version.append(Operation::Candidate(result, candidate_id));
+        version.consider();
+        return;
+    }
+
+    // In exhaustive mode the concrete spill target can matter for later operand
+    // placements, so each viable target combination becomes its own branch. In
+    // greedy mode only the cheapest target is taken (previous behavior).
+    let params_rc = version.parameters().clone();
+    let per_cell_options = spill_cells
+        .iter()
+        .map(|&cell| {
+            let options = spill_target_options(
+                &params_rc.arch.copy_graph,
+                version.state(),
+                cell,
+                &write_cells,
+            );
+            assert!(!options.is_empty(), "a spill target should be available");
+            match params.mode {
+                CompilationMode::Exhaustive => options,
+                CompilationMode::Greedy => options.into_iter().take(1).collect_vec(),
+            }
+        })
+        .collect_vec();
+
+    for combo in per_cell_options
+        .iter()
+        .map(|options| options.iter())
+        .multi_cartesian_product()
+    {
+        // two values must not be spilled into the same cell
+        if combo.iter().map(|option| option.to_cell).duplicates().count() > 0 {
+            continue;
+        }
+        let mut version = version.branch();
+        for (&cell, option) in spill_cells.iter().zip(&combo) {
+            apply_spill_option(&mut version, cell, option);
+        }
+        apply_state(candidate_id, &mut version, &result);
+        version.append(Operation::Candidate(result.clone(), candidate_id));
+        version.consider();
+    }
 }
 
-fn spill_necessary<V: ProgramVersion>(version: &mut V, instruction: &Instruction<V::CT>) {
-    let cells = instruction.write_cells().collect::<FxHashSet<_>>();
-    for &cell in &cells {
+fn cells_needing_spill<V: ProgramVersion>(
+    version: &V,
+    write_cells: &FxHashSet<Cell<V::CT>>,
+) -> Vec<Cell<V::CT>> {
+    let mut cells = Vec::new();
+    for &cell in write_cells {
         let Some(signal) = version.state().cell(cell) else {
             continue;
         };
@@ -220,11 +273,12 @@ fn spill_necessary<V: ProgramVersion>(version: &mut V, instruction: &Instruction
         if !version
             .state()
             .cells_with_id(signal.node_id())
-            .any(|(other_cell, _)| !cells.contains(&other_cell))
+            .any(|(other_cell, _)| !write_cells.contains(&other_cell))
         {
-            force_spill(version, cell, &cells);
+            cells.push(cell);
         }
     }
+    cells
 }
 
 fn apply_state<V: ProgramVersion>(computed: Id, version: &mut V, instruction: &Instruction<V::CT>) {
