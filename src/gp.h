@@ -34,6 +34,9 @@ extern "C"
     compiling,
     compiling_memusage,
     greedy_estimate,
+    // lp extraction enumerating the k cheapest structurally distinct networks;
+    // all of them are compiled and the best program wins
+    kbest,
   };
   enum class compilation_mode
   {
@@ -71,6 +74,9 @@ extern "C"
     uint64_t num_hints = 0;
     output_hint const* output_hints = nullptr;
     uint64_t num_output_hints = 0;
+    // number of extraction candidates evaluated by the kbest strategy
+    // (0 selects the default)
+    uint64_t num_extraction_candidates = 0;
   };
 }
 

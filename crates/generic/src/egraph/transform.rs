@@ -174,7 +174,7 @@ impl<'s, CT: CellType, L: NetworkLanguage, N: Analysis<L>> TransformationState<'
                         && typ.arity().is_none_or(|instr_arity| arity == instr_arity)
                 })
                 .map(|instr| {
-                    let children = node
+                    let mut children = node
                         .children()
                         .iter()
                         .enumerate()
@@ -183,6 +183,15 @@ impl<'s, CT: CellType, L: NetworkLanguage, N: Analysis<L>> TransformationState<'
                                 [instr.input_inverted.contains(&i) as usize]
                         })
                         .collect_vec();
+                    // The gate functions (and/xor/maj) are symmetric, so once each
+                    // operand polarity has been mapped to the according e-class the
+                    // argument order carries no information: sort it to merge
+                    // commuted duplicates of the same instruction. This must not be
+                    // done when the instruction inverts specific input positions,
+                    // since rebuilding re-applies those inversions positionally.
+                    if instr.input_inverted == InputIndices::None {
+                        children.sort();
+                    }
                     let id = self
                         .egraph
                         .add(InstructionEGraphLanguage::Instruction(instr.id, children));
@@ -207,7 +216,26 @@ pub fn transform_egraph<L: NetworkLanguage, N: Analysis<L>, CT: CellType>(
         dummy_counter: 0,
     };
 
+    // only classes reachable from the outputs can occur in an extraction;
+    // skipping the rest keeps the transformed graph (and the ILP built from
+    // it) small
+    let mut reachable = FxHashSet::default();
+    let mut stack: Vec<Id> = outputs.iter().map(|id| egraph.find(*id)).collect();
+    while let Some(id) = stack.pop() {
+        if !reachable.insert(id) {
+            continue;
+        }
+        for node in &egraph[id].nodes {
+            for child in node.children() {
+                stack.push(egraph.find(*child));
+            }
+        }
+    }
+
     for eclass in egraph.classes() {
+        if !reachable.contains(&eclass.id) {
+            continue;
+        }
         let mapped_eclass_ids = state.get_mapped_eclasses(eclass.id);
         for node in &eclass.nodes {
             for (instruction_id, instruction_type, instruction_inverted_node) in state

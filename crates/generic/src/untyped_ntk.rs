@@ -85,6 +85,12 @@ pub fn create_rewrites<N: Analysis<UntypedNetworkLanguage>, CT: CellType>(
             rewrite!("maj-majority-2"; "(maj ?x (! ?x) ?y)" => "?y"),
             rewrite!("maj-assoc"; "(maj ?x ?u (maj ?y ?u ?z))" => "(maj ?z ?u (maj ?y ?u ?x))"),
         ]);
+        // complementary associativity: <x u <y !u z>> = <x u <y x z>>
+        // (part of the MIG axiomatic system; without it, rotating which operand
+        // of a chained majority appears inverted is practically unreachable)
+        rewrites.extend(
+            rewrite!("maj-compl-assoc"; "(maj ?x ?u (maj ?y (! ?u) ?z))" <=> "(maj ?x ?u (maj ?y ?x ?z))"),
+        );
         rewrites.extend(
             rewrite!("maj-dist"; "(maj ?x ?y (maj ?u ?v ?z))" <=> "(maj (maj ?x ?y ?u) (maj ?x ?y ?v) ?z)")
         );

@@ -53,20 +53,20 @@ int main( int argc, char** argv )
 {
   // exec
   //  <benchmark>
-  //  <arch:                imply / plim / felix / ambit>
+  //  <arch:                imply / plim / felix / ambit / simdram>
   //  <mode:                greedy / exhaustive>
   //  <candidate selection: all / plim_compiler>
-  //  <rewriting mode:      none / compiling / lp / greedy>
+  //  <rewriting mode:      none / compiling / lp / greedy / kbest[<n>]>
   //  <rewriting size factor>
 
   if ( argc != 7 )
   {
     std::cerr << "usage: " << argv[0]
               << "  <benchmark>\n"
-              << "  <arch:                imply / plim / felix / ambit>\n"
+              << "  <arch:                imply / plim / felix / ambit / simdram>\n"
               << "  <mode:                greedy / exhaustive>\n"
               << "  <candidate selection: all / plim_compiler>\n"
-              << "  <rewriting mode:      none / compiling / lp / greedy>\n"
+              << "  <rewriting mode:      none / compiling / lp / greedy / kbest[<n>]>\n"
               << "  <rewriting size factor>" << std::endl;
     return 1;
   }
@@ -127,6 +127,24 @@ int main( int argc, char** argv )
   {
     settings.rewriting = rewriting_strategy::greedy_estimate;
   }
+  else if ( rewriting.starts_with( "kbest" ) )
+  {
+    // "kbest" uses the default candidate count, "kbest<n>" (e.g. kbest16) sets it
+    settings.rewriting = rewriting_strategy::kbest;
+    auto const rest = rewriting.substr( 5 );
+    if ( !rest.empty() )
+    {
+      try
+      {
+        settings.num_extraction_candidates = std::stoull( rest );
+      }
+      catch ( std::exception& )
+      {
+        std::cerr << "invalid candidate count in '" << rewriting << "'" << std::endl;
+        return 1;
+      }
+    }
+  }
   else
   {
     std::cerr << "invalid rewriting strategy" << std::endl;
@@ -138,7 +156,7 @@ int main( int argc, char** argv )
   // hint: place input 2 (carry-in) in DCC[1] for SIMDRAM
   // cell_type_idx: 0=Constant, 1=T, 2=DCC, 3=D
   // input_hint hints[] = { { .input_index = 2, .cell_type_idx = 2, .cell_index = 1 }};
-  input_hint hints[] = { { 2, 2, 1 }  };
+  /*input_hint hints[] = { { 2, 2, 1 }  };
   // D[1] pre-copied into T[0], T[1], T[2]
 
   if ( arch == "simdram" )
@@ -154,7 +172,7 @@ int main( int argc, char** argv )
   {
     settings.output_hints = out_hints;
     settings.num_output_hints = 1;
-  }
+  }*/
 
   compiler_statistics stat;
   if ( arch == "imply" )

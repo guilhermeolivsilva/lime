@@ -20,9 +20,11 @@ use lime_generic_def::{Architecture, Cell, CellType};
 pub use lime_macros::define_generic_architecture;
 
 use crate::{
-    compilation::{CandidateSelection, CompilationMode, CompilationParameters, compile},
+    compilation::{
+        CandidateSelection, CompilationMode, CompilationParameters, CompilationResult, compile,
+    },
     copy::CopyGraph,
-    cost::OperationCost,
+    cost::{Cost, OperationCost},
     egraph::{RewritingStatistics, RewritingStrategy, rewriting_receiver},
     untyped_ntk::UntypedNetwork,
     validation::rebuild_network,
@@ -72,6 +74,9 @@ pub struct CompilerSettings {
     pub num_hints: u64,
     pub output_hints: *const OutputHint,
     pub num_output_hints: u64,
+    /// number of extraction candidates evaluated by the k-best rewriting
+    /// strategy (0 selects the default)
+    pub num_extraction_candidates: u64,
 }
 
 pub fn generic_compiler_entrypoint<CT: CellType, C: OperationCost<CT>>(
@@ -88,12 +93,16 @@ pub fn generic_compiler_entrypoint<CT: CellType, C: OperationCost<CT>>(
         arch.clone(),
         settings.rewriting,
         settings.rewriting_size_factor as usize,
+        match settings.num_extraction_candidates {
+            0 => 8,
+            n => n as usize,
+        },
         settings.candidate_selector,
         settings.mode,
         cost.clone(),
         disjunct_input_output,
     )
-    .map(move |(ntk, rewriting_statistics)| {
+    .map(move |(ntks, rewriting_statistics)| {
         let hints = if settings.num_hints > 0 {
             unsafe { std::slice::from_raw_parts(settings.hints, settings.num_hints as usize) }
         } else {
@@ -106,27 +115,49 @@ pub fn generic_compiler_entrypoint<CT: CellType, C: OperationCost<CT>>(
         } else {
             &[]
         };
-        let input_cells = get_input_cells(&arch, &ntk, hints);
-        eprintln!("=== input cells: {:?}", input_cells);
-        let output_cells = get_output_cells(&arch, &ntk, output_hints);
-        eprintln!("=== pinned output cells: {:?}", output_cells);
 
-        // add false node to match mockturtle network count if unchanged
-        let ntk_size = ntk.size() as u64 + (!ntk.contains(&Node::False)) as u64;
+        // compile every extraction candidate and keep the cheapest program
+        let num_candidates = ntks.len();
         let t_compile = Instant::now();
-        let result = compile(CompilationParameters {
-            arch,
-            cost: cost.clone(),
-            input_cells: input_cells.clone(),
-            output_cells,
-            network: ntk,
-            mode: settings.mode,
-            candidate_selection: settings.candidate_selector,
-            disjunct_input_output,
-        })
-        .expect("compiler should succeed");
-        let t_compile = (Instant::now() - t_compile).as_millis() as u64;
+        let mut best: Option<(Cost, CompilationResult<CT>, Vec<Cell<CT>>, u64)> = None;
+        for ntk in ntks {
+            let input_cells = get_input_cells(&arch, &ntk, hints);
+            let output_cells = get_output_cells(&arch, &ntk, output_hints);
 
+            // add false node to match mockturtle network count if unchanged
+            let ntk_size = ntk.size() as u64 + (!ntk.contains(&Node::False)) as u64;
+            let Some(result) = compile(CompilationParameters {
+                arch: arch.clone(),
+                cost: cost.clone(),
+                input_cells: input_cells.clone(),
+                output_cells,
+                network: ntk,
+                mode: settings.mode,
+                candidate_selection: settings.candidate_selector,
+                disjunct_input_output,
+            }) else {
+                eprintln!("=== candidate could not be compiled, skipping");
+                continue;
+            };
+            let program_cost = cost.program_cost(&result.program);
+            if num_candidates > 1 {
+                eprintln!(
+                    "=== candidate compiled: cost {program_cost}, {} instructions",
+                    result.program.instructions().count()
+                );
+            }
+            if best
+                .as_ref()
+                .is_none_or(|(best_cost, ..)| program_cost < *best_cost)
+            {
+                best = Some((program_cost, result, input_cells, ntk_size));
+            }
+        }
+        let t_compile = (Instant::now() - t_compile).as_millis() as u64;
+        let (program_cost, result, input_cells, ntk_size) =
+            best.expect("compiler should succeed");
+
+        eprintln!("=== input cells: {:?}", input_cells);
         eprintln!("=== final program:");
         eprintln!("{}", result.program);
 
@@ -143,11 +174,10 @@ pub fn generic_compiler_entrypoint<CT: CellType, C: OperationCost<CT>>(
             };
 
         let num_cells = result.program.num_cells() as u64;
-        let cost = cost.program_cost(&result.program);
         let num_instr = result.program.instructions().count() as u64;
 
         CompilerStatistics {
-            cost: cost.0,
+            cost: program_cost.0,
             ntk_size,
             rewrite: rewriting_statistics,
             t_compile,

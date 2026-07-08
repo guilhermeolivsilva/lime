@@ -14,6 +14,7 @@ use crate::{
     egraph::{
         analysis::LimeAnalysis,
         comp_extraction::CompilingCostFunction,
+        kbest_lp::KBestLpExtractor,
         opt_extractor::OptExtractor,
         transform::{LpInversionCostFunction, rebuild_network, transform_egraph},
         trimming::trim_egraph,
@@ -23,6 +24,7 @@ use crate::{
 
 mod analysis;
 mod comp_extraction;
+mod kbest_lp;
 mod opt_extractor;
 mod transform;
 mod trimming;
@@ -34,7 +36,19 @@ pub enum RewritingStrategy {
     Compiling,
     CompilingMemusage,
     GreedyEstimate,
+    /// LP extraction that enumerates the K cheapest structurally distinct
+    /// networks; the caller compiles all of them and keeps the best program.
+    KBest,
 }
+
+/// Additional objective slack allowed beyond the optimum when enumerating
+/// k-best extraction candidates. This admits slightly larger networks, whose
+/// schedules can still win (e.g. by recomputing a value instead of spilling).
+const KBEST_OBJECTIVE_SLACK: f64 = 2.0;
+
+/// CBC time limit in seconds per k-best solve; when exceeded, the best
+/// incumbent found so far is used as the candidate.
+const KBEST_SOLVE_TIME_LIMIT: f64 = 60.0;
 
 #[derive(Debug)]
 #[repr(C)]
@@ -51,11 +65,13 @@ pub fn rewriting_receiver<CT: CellType, C: OperationCost<CT>>(
     arch: Rc<ArchitectureMeta<CT>>,
     strategy: RewritingStrategy,
     size_factor: usize,
+    num_candidates: usize,
     candidate_selection: CandidateSelection,
     compilation_mode: CompilationMode,
     cost: C,
     disjunct_input_output: bool,
-) -> impl Receiver<Gate = UntypedNetwork, Result = (Network<UntypedNetwork>, RewritingStatistics)> {
+) -> impl Receiver<Gate = UntypedNetwork, Result = (Vec<Network<UntypedNetwork>>, RewritingStatistics)>
+{
     EGraph::<UntypedNetworkLanguage, LimeAnalysis>::default().map(move |(egraph, mut outputs)| {
         eprintln!("rewriting to size {size_factor}");
         let rules = create_rewrites(&arch);
@@ -89,7 +105,7 @@ pub fn rewriting_receiver<CT: CellType, C: OperationCost<CT>>(
         eprintln!("Trimmed to size {}", egraph.total_number_of_nodes());
 
         let t_extractor = Instant::now();
-        let ntk = match strategy {
+        let ntks = match strategy {
             RewritingStrategy::Compiling | RewritingStrategy::CompilingMemusage => {
                 let extractor = OptExtractor::new(
                     &egraph,
@@ -102,10 +118,12 @@ pub fn rewriting_receiver<CT: CellType, C: OperationCost<CT>>(
                         memusage: matches!(strategy, RewritingStrategy::CompilingMemusage),
                     },
                 );
-                extractor
-                    .choices()
-                    .send(NetworkReceiver::default(), outputs.iter().cloned())
-                    .unwrap()
+                vec![
+                    extractor
+                        .choices()
+                        .send(NetworkReceiver::default(), outputs.iter().cloned())
+                        .unwrap(),
+                ]
             }
             RewritingStrategy::GreedyEstimate => {
                 eprintln!("transforming");
@@ -115,7 +133,7 @@ pub fn rewriting_receiver<CT: CellType, C: OperationCost<CT>>(
                 let extractor = Extractor::new(&transformed, cost.clone());
                 let (cost, ntk) = rebuild_network(&extractor, &outputs, &arch, &mut cost);
                 rebuilt_ntk_cost = cost;
-                ntk
+                vec![ntk]
             }
             RewritingStrategy::LP => {
                 eprintln!("transforming");
@@ -126,17 +144,51 @@ pub fn rewriting_receiver<CT: CellType, C: OperationCost<CT>>(
                 let (expr, outputs) = extractor.solve_multiple(&outputs);
                 let (cost, ntk) = rebuild_network(&expr, &outputs, &arch, &mut cost);
                 rebuilt_ntk_cost = cost;
-                ntk
+                vec![ntk]
             }
-            RewritingStrategy::None => Extractor::new(&egraph, AstDepth)
-                .send(NetworkReceiver::default(), outputs.iter().cloned())
-                .unwrap(),
+            RewritingStrategy::KBest => {
+                eprintln!("transforming");
+                let (transformed, outputs) = transform_egraph(&egraph, &arch, &outputs);
+                eprintln!(
+                    "extracting {num_candidates} candidates (transformed e-graph: {} classes, {} nodes)",
+                    transformed.number_of_classes(),
+                    transformed.total_number_of_nodes()
+                );
+                let mut cost = LpInversionCostFunction::new(&arch, cost.clone());
+                let mut extractor = KBestLpExtractor::new(&transformed, cost.clone());
+                let solutions = extractor.solve_k(
+                    &outputs,
+                    num_candidates,
+                    KBEST_OBJECTIVE_SLACK,
+                    KBEST_SOLVE_TIME_LIMIT,
+                );
+                let ntks = solutions
+                    .iter()
+                    .map(|solution| {
+                        let (cost, ntk) =
+                            rebuild_network(&solution.expr, &solution.roots, &arch, &mut cost);
+                        eprintln!(
+                            "=== extraction candidate: objective {:.3}, cost {cost}, size {}",
+                            solution.objective,
+                            ntk.size()
+                        );
+                        (cost, ntk)
+                    })
+                    .collect::<Vec<_>>();
+                rebuilt_ntk_cost = ntks.first().map(|(cost, _)| *cost).unwrap_or(0.0);
+                ntks.into_iter().map(|(_, ntk)| ntk).collect()
+            }
+            RewritingStrategy::None => vec![
+                Extractor::new(&egraph, AstDepth)
+                    .send(NetworkReceiver::default(), outputs.iter().cloned())
+                    .unwrap(),
+            ],
         };
         let t_extractor = (Instant::now() - t_extractor).as_millis() as u64;
         eprintln!("t-extractor: {t_extractor}");
 
         (
-            ntk,
+            ntks,
             RewritingStatistics {
                 n_nodes_post_trim,
                 n_nodes_pre_trim,
