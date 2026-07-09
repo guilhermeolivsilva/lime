@@ -94,7 +94,7 @@ pub fn generic_compiler_entrypoint<CT: CellType, C: OperationCost<CT>>(
         settings.rewriting,
         settings.rewriting_size_factor as usize,
         match settings.num_extraction_candidates {
-            0 => 8,
+            0 => 32,
             n => n as usize,
         },
         settings.candidate_selector,

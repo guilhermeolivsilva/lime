@@ -335,6 +335,55 @@ fn fa_manual_form_simdram_no_hints() {
     assert!(count <= 9, "expected at most 9 instructions, got {count}");
 }
 
+// mux as the factored form found by hand: bi = (i2 | !i3) & (i1 | i3),
+// i.e. AND(OR(i2,!i3), OR(i1,i3)). The hand schedule does this in 8 Ambit ops.
+fn mux_factored() -> Network<UntypedNetwork> {
+    let mut ntk = Network::default();
+    let i1 = Signal::new(ntk.add(Node::Input(0)), false);
+    let i2 = Signal::new(ntk.add(Node::Input(1)), false);
+    let i3 = Signal::new(ntk.add(Node::Input(2)), false);
+    let f = Signal::new(ntk.add(Node::False), false);
+    let t = !f;
+    // OR(a,b) = maj(a, b, true)
+    let g1 = Signal::new(ntk.add(Node::Gate(UntypedNetwork::Maj(vec![i2, !i3, t]))), false);
+    let g2 = Signal::new(ntk.add(Node::Gate(UntypedNetwork::Maj(vec![i1, i3, t]))), false);
+    // AND(a,b) = maj(a, b, false)
+    let g3 = Signal::new(ntk.add(Node::Gate(UntypedNetwork::Maj(vec![g1, g2, f]))), false);
+    ntk.set_outputs(vec![g3]);
+    ntk
+}
+
+#[test]
+fn mux_factored_ambit_instruction_count() {
+    let arch = Ambit::new();
+    let cost = EqualCosts;
+    let arch = ArchitectureMeta {
+        copy_graph: CopyGraph::build(&arch, &cost),
+        arch,
+    };
+    let result = compile(CompilationParameters {
+        arch: Rc::new(arch),
+        candidate_selection: CandidateSelection::All,
+        cost: EqualCosts,
+        disjunct_input_output: false,
+        input_cells: vec![
+            Cell::new(AmbitCellType::D, 0),
+            Cell::new(AmbitCellType::D, 1),
+            Cell::new(AmbitCellType::D, 2),
+        ],
+        output_cells: vec![None],
+        mode: CompilationMode::Exhaustive,
+        network: mux_factored(),
+    })
+    .unwrap();
+    println!("{}", result.program);
+    let n = result.program.instructions().count();
+    println!("instruction count: {n}");
+    // The scheduler reaches the hand-found 8-op program when given the factored
+    // network; the gap to `kbest` is purely which network extraction hands it.
+    assert!(n <= 8, "expected at most 8 instructions, got {n}");
+}
+
 #[test]
 fn test_compile() {
     let ntk = mux2();

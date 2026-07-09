@@ -56,18 +56,21 @@ int main( int argc, char** argv )
   //  <arch:                imply / plim / felix / ambit / simdram>
   //  <mode:                greedy / exhaustive>
   //  <candidate selection: all / plim_compiler>
-  //  <rewriting mode:      none / compiling / lp / greedy / kbest[<n>]>
+  //  <rewriting mode:      none / compiling / lp / greedy / kbest[<n>] / perturbed[<n>]>
   //  <rewriting size factor>
+  //  [convention:          none / carry-in / loop-carry]   (optional, fa/simdram only)
 
-  if ( argc != 7 )
+  if ( argc != 7 && argc != 8 )
   {
     std::cerr << "usage: " << argv[0]
               << "  <benchmark>\n"
               << "  <arch:                imply / plim / felix / ambit / simdram>\n"
               << "  <mode:                greedy / exhaustive>\n"
               << "  <candidate selection: all / plim_compiler>\n"
-              << "  <rewriting mode:      none / compiling / lp / greedy / kbest[<n>]>\n"
-              << "  <rewriting size factor>" << std::endl;
+              << "  <rewriting mode:      none / compiling / lp / greedy / kbest[<n>] / perturbed[<n>]>\n"
+              << "  <rewriting size factor>\n"
+              << "  [convention:          none / carry-in / loop-carry]  (optional, fa/simdram)"
+              << std::endl;
     return 1;
   }
 
@@ -77,6 +80,7 @@ int main( int argc, char** argv )
   std::string candsel = argv[4];
   std::string rewriting = argv[5];
   std::string rewriting_size_factor_str = argv[6];
+  std::string convention = argc == 8 ? argv[7] : "none";
 
   compiler_settings settings;
   if ( mode == "greedy" )
@@ -127,16 +131,26 @@ int main( int argc, char** argv )
   {
     settings.rewriting = rewriting_strategy::greedy_estimate;
   }
-  else if ( rewriting.starts_with( "kbest" ) )
+  else if ( rewriting.starts_with( "kbest" ) || rewriting.starts_with( "perturbed" ) )
   {
-    // "kbest" uses the default candidate count, "kbest<n>" (e.g. kbest16) sets it
-    settings.rewriting = rewriting_strategy::kbest;
-    auto const rest = rewriting.substr( 5 );
+    // "<strategy>" uses the default candidate count, "<strategy><n>"
+    // (e.g. kbest16 / perturbed16) sets it
+    std::string_view rest;
+    if ( rewriting.starts_with( "kbest" ) )
+    {
+      settings.rewriting = rewriting_strategy::kbest;
+      rest = std::string_view( rewriting ).substr( 5 );
+    }
+    else
+    {
+      settings.rewriting = rewriting_strategy::perturbed;
+      rest = std::string_view( rewriting ).substr( 9 );
+    }
     if ( !rest.empty() )
     {
       try
       {
-        settings.num_extraction_candidates = std::stoull( rest );
+        settings.num_extraction_candidates = std::stoull( std::string( rest ) );
       }
       catch ( std::exception& )
       {
@@ -153,26 +167,40 @@ int main( int argc, char** argv )
 
   settings.rewriting_size_factor = std::stoull( rewriting_size_factor_str );
 
-  // hint: place input 2 (carry-in) in DCC[1] for SIMDRAM
-  // cell_type_idx: 0=Constant, 1=T, 2=DCC, 3=D
-  // input_hint hints[] = { { .input_index = 2, .cell_type_idx = 2, .cell_index = 1 }};
-  /*input_hint hints[] = { { 2, 2, 1 }  };
-  // D[1] pre-copied into T[0], T[1], T[2]
-
-  if ( arch == "simdram" )
-  {
-    settings.hints = hints;
-    settings.num_hints = 1;
-  }
-
-  // pin output 1 (carry-out) to DCC[1] as well: together with the input hint the
-  // carry is loop-resident in DCC[1] (carry-in read from it, carry-out left in it)
+  // Loop-carry convention for the full adder on SIMDRAM (cell_type_idx:
+  // 0=Constant, 1=T, 2=DCC, 3=D):
+  //   carry-in  (input 2)  placed in DCC[1]        -> read in place by a TRA
+  //   carry-out (output 1) pinned to DCC[1]        -> stays resident for the
+  //                                                   next loop iteration
+  // "carry-in" enables the 8-op schedule; "loop-carry" additionally keeps the
+  // carry-out in DCC[1] instead of a D row (still 8 ops).
+  input_hint hints[] = { { 2, 2, 1 } };
   output_hint out_hints[] = { { 1, 2, 1 } };
-  if ( arch == "simdram" && benchmark == "fa" )
+  if ( convention != "none" )
   {
-    settings.output_hints = out_hints;
-    settings.num_output_hints = 1;
-  }*/
+    if ( !( arch == "simdram" && benchmark == "fa" ) )
+    {
+      std::cerr << "convention '" << convention
+                << "' is only defined for benchmark 'fa' on arch 'simdram'" << std::endl;
+      return 1;
+    }
+    if ( convention == "carry-in" || convention == "loop-carry" )
+    {
+      settings.hints = hints;
+      settings.num_hints = 1;
+    }
+    else
+    {
+      std::cerr << "invalid convention '" << convention
+                << "' (none / carry-in / loop-carry)" << std::endl;
+      return 1;
+    }
+    if ( convention == "loop-carry" )
+    {
+      settings.output_hints = out_hints;
+      settings.num_output_hints = 1;
+    }
+  }
 
   compiler_statistics stat;
   if ( arch == "imply" )

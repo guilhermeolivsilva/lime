@@ -1,4 +1,5 @@
 use core::slice;
+use std::hash::{Hash, Hasher};
 use std::iter;
 
 use derive_more::Display;
@@ -471,6 +472,53 @@ impl<'s, CT: CellType, C: OperationCost<CT>> CostFunction<InstructionEGraphLangu
     {
         OrderedFloat(
             self.get_cost(enode) + enode.children().iter().map(|id| costs(*id).0).sum::<f64>(),
+        )
+    }
+}
+
+/// Wraps [`LpInversionCostFunction`] with a deterministic per-node cost jitter.
+/// Running greedy extraction under different seeds explores structurally
+/// distinct near-optimal networks, which the compile-off then evaluates with
+/// the real compiler. Seed 0 with amplitude 0 reproduces the unperturbed greedy
+/// extraction.
+#[derive(Clone)]
+pub struct JitteredCost<'a, CT: CellType, C: OperationCost<CT>> {
+    inner: LpInversionCostFunction<'a, CT, C>,
+    seed: u64,
+    amplitude: f64,
+}
+
+impl<'a, CT: CellType, C: OperationCost<CT>> JitteredCost<'a, CT, C> {
+    pub fn new(inner: LpInversionCostFunction<'a, CT, C>, seed: u64, amplitude: f64) -> Self {
+        Self {
+            inner,
+            seed,
+            amplitude,
+        }
+    }
+}
+
+impl<'a, CT: CellType, C: OperationCost<CT>> CostFunction<InstructionEGraphLanguage>
+    for JitteredCost<'a, CT, C>
+{
+    type Cost = OrderedFloat<f64>;
+
+    fn cost<Cs>(&mut self, enode: &InstructionEGraphLanguage, mut costs: Cs) -> Self::Cost
+    where
+        Cs: FnMut(Id) -> Self::Cost,
+    {
+        let jitter = if self.amplitude == 0.0 {
+            0.0
+        } else {
+            let mut h = rustc_hash::FxHasher::default();
+            self.seed.hash(&mut h);
+            enode.hash(&mut h);
+            (h.finish() as f64 / u64::MAX as f64) * self.amplitude
+        };
+        OrderedFloat(
+            self.inner.get_cost(enode)
+                + jitter
+                + enode.children().iter().map(|id| costs(*id).0).sum::<f64>(),
         )
     }
 }

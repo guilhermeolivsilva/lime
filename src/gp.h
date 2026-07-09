@@ -34,9 +34,12 @@ extern "C"
     compiling,
     compiling_memusage,
     greedy_estimate,
-    // lp extraction enumerating the k cheapest structurally distinct networks;
+    // ILP extraction enumerating the k cheapest structurally distinct networks;
     // all of them are compiled and the best program wins
     kbest,
+    // cost-perturbed greedy extraction producing diverse candidate networks;
+    // all of them are compiled and the best program wins (much cheaper than kbest)
+    perturbed,
   };
   enum class compilation_mode
   {
