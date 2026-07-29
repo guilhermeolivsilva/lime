@@ -11,7 +11,6 @@ use std::rc::Rc;
 pub struct CompilingCostFunction<CT: CellType, C: OperationCost<CT>> {
     pub arch: Rc<ArchitectureMeta<CT>>,
     pub cost: C,
-    pub mode: CompilationMode,
     pub candidate_selection: CandidateSelection,
     pub disjunct_input_output: bool,
     pub memusage: bool,
@@ -45,7 +44,11 @@ impl<L: NetworkLanguage, A: Analysis<L>, CT: CellType, C: OperationCost<CT>> Opt
             output_cells: vec![None; ntk.outputs().len()],
             network: ntk,
             cost: self.cost.clone(),
-            mode: self.mode,
+            // This is a per-e-node cost *estimate* over the whole e-graph, so it
+            // must stay cheap: always use greedy compilation regardless of the
+            // final compile mode. Exhaustive here explodes (hundreds of internal
+            // compiles, each running the full anytime search).
+            mode: CompilationMode::Greedy,
             candidate_selection: self.candidate_selection,
             disjunct_input_output: self.disjunct_input_output,
         })?;

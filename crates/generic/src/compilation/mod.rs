@@ -4,9 +4,9 @@ pub mod step;
 
 use std::rc::Rc;
 
-use eggmock::{Gate, Network};
+use eggmock::{Gate, Id, Network, Node};
 use itertools::Itertools;
-use lime_generic_def::{Cell, CellPat, CellType, InputIndices, Pats};
+use lime_generic_def::{Cell, CellPat, CellType, InputIndices, Instruction, Pats};
 use rustc_hash::FxHashSet;
 
 use crate::{
@@ -20,7 +20,7 @@ use crate::{
     program::{
         DummyProgramVersion, ProgramVersion,
         collection::DeltaCollectionProgramVersion,
-        state::{Program, State, StateDelta, StateSavepoint},
+        state::{Operation, Program, State, StateDelta, StateSavepoint},
     },
 };
 
@@ -122,15 +122,95 @@ fn greedy_search<CT: CellType, G: Gate, C: OperationCost<CT>>(
     }
 }
 
+/// Static facts about a compilation used to bound the exhaustive search.
+struct SearchBounds {
+    /// Number of gate nodes in the network. Every one of them has to be
+    /// computed by at least one instruction, and `optimize_outputs` never
+    /// removes a candidate instruction, so an uncomputed gate always costs at
+    /// least `min_op_cost` in any completion.
+    total_gates: usize,
+    /// Cost of the cheapest instruction the architecture offers.
+    min_op_cost: Cost,
+}
+
+impl SearchBounds {
+    fn new<CT: CellType, G: Gate, C: OperationCost<CT>>(
+        params: &CompilationParameters<CT, G, C>,
+    ) -> Self {
+        let total_gates = (0..params.network.size())
+            .filter(|i| {
+                matches!(
+                    params.network.node(Id::from(*i as u32)),
+                    Node::Gate(_)
+                )
+            })
+            .count();
+        let min_op_cost = params
+            .arch
+            .instructions()
+            .iter()
+            .map(|typ| {
+                params.cost.cost(&Instruction::<CT> {
+                    typ: typ.clone(),
+                    inputs: Vec::new(),
+                    outputs: Vec::new(),
+                })
+            })
+            .min()
+            .unwrap_or_default();
+        Self {
+            total_gates,
+            min_op_cost,
+        }
+    }
+
+    /// Admissible lower bound on the cost of any completion of `program`.
+    fn lower_bound<CT: CellType, C: OperationCost<CT>>(
+        &self,
+        cost: &C,
+        program: &Program<CT>,
+    ) -> Cost {
+        let mut optimized = program.clone();
+        optimize_outputs(&mut optimized);
+        let computed = optimized
+            .0
+            .iter()
+            .filter(|op| matches!(op, Operation::Candidate(..)))
+            .count();
+        let remaining = self.total_gates.saturating_sub(computed);
+        cost.program_cost(&optimized) + self.min_op_cost * remaining as f64
+    }
+}
+
 fn exhaustive_search<CT: CellType, G: Gate, C: OperationCost<CT>>(
     params: &Rc<CompilationParameters<CT, G, C>>,
     strategy: impl StepFn<CT, G, C>,
 ) -> Option<CompilationResult<CT>> {
     let mut state = State::initialize(params);
-    let mut result = None;
+    let bounds = SearchBounds::new(params);
+
+    // Warm-start the incumbent with the greedy solution. It is a valid program,
+    // so its cost is an immediate upper bound and branch-and-bound can prune
+    // from the very first branch -- otherwise the whole first root-to-leaf
+    // descent runs unpruned before any incumbent exists, which is what makes
+    // wider networks (add4, mul4) blow up.
+    let mut result = greedy_search(params, &strategy).map(|greedy| {
+        let cost = params.cost.program_cost(&greedy.program);
+        (cost, greedy)
+    });
+
+    // Anytime search: optimal scheduling is exponential in the number of gates,
+    // so a wide network (add4, mul4) cannot be searched to completion. Bound the
+    // number of explored nodes and return the best incumbent found. Because the
+    // incumbent is warm-started with the greedy solution, the result is always
+    // at least as good as greedy, exactly optimal when the tree fits the budget
+    // (all the small kernels do), and best-effort otherwise -- in bounded time.
+    let mut budget = EXHAUSTIVE_NODE_BUDGET;
     exhaustive_search_recurse(
         params,
+        &bounds,
         &mut result,
+        &mut budget,
         state.savepoint(),
         vec![Default::default()],
         &strategy,
@@ -138,13 +218,25 @@ fn exhaustive_search<CT: CellType, G: Gate, C: OperationCost<CT>>(
     result.map(|(_, result)| result)
 }
 
+/// Maximum number of internal nodes the exhaustive search expands before it
+/// stops and returns the best incumbent. Sized so the small kernels (fa, add2,
+/// mux1, ...) are searched to completion (optimal), while wide networks stop in
+/// bounded time with a best-effort (>= greedy) result.
+const EXHAUSTIVE_NODE_BUDGET: u64 = 30_000;
+
 fn exhaustive_search_recurse<CT: CellType, G: Gate, C: OperationCost<CT>>(
     params: &Rc<CompilationParameters<CT, G, C>>,
+    bounds: &SearchBounds,
     best: &mut Option<(Cost, CompilationResult<CT>)>,
+    budget: &mut u64,
     mut state: StateSavepoint<CT, G>,
     deltas: Vec<StateDelta<CT>>,
     step: &impl StepFn<CT, G, C>,
 ) {
+    if *budget == 0 {
+        return;
+    }
+    *budget -= 1;
     if state.candidates().is_empty() {
         // output placement can fail (e.g. conflicting pinned outputs); such a
         // branch is simply not a valid solution
@@ -163,17 +255,36 @@ fn exhaustive_search_recurse<CT: CellType, G: Gate, C: OperationCost<CT>>(
             *best = Some((cost, result));
         }
     } else {
+        // Explore the cheapest branches first: a good incumbent found early makes
+        // the bound below prune far more of the remaining tree.
+        let mut deltas = deltas;
+        deltas.sort_by_key(|delta| params.cost.program_cost(delta.program_delta()));
+
         for delta in deltas {
-            let mut deltas = Vec::new();
             let mut state = state.savepoint();
             state.replay(delta);
 
+            // Branch and bound: if no completion of this branch can beat the
+            // incumbent, prune it. See `SearchBounds::lower_bound` -- note the
+            // partial has to be run through `optimize_outputs` first, because
+            // that pass *removes* copy operations, so the raw partial cost can
+            // exceed the cost of the finished program and is NOT a valid bound.
+            //
+            // `>` rather than `>=`, so equal-cost branches are still explored --
+            // `finalize` breaks cost ties by cell count.
+            if let Some((best_cost, _)) = best.as_ref() {
+                if bounds.lower_bound(&params.cost, state.program()) > *best_cost {
+                    continue;
+                }
+            }
+
+            let mut child_deltas = Vec::new();
             step.step(
                 params,
-                DeltaCollectionProgramVersion::new(state.savepoint(), params, &mut deltas),
+                DeltaCollectionProgramVersion::new(state.savepoint(), params, &mut child_deltas),
             );
 
-            exhaustive_search_recurse(params, best, state, deltas, step);
+            exhaustive_search_recurse(params, bounds, best, budget, state, child_deltas, step);
         }
     }
 }

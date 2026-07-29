@@ -183,6 +183,103 @@ std::optional<ntk_t> get_ntk( std::string const& key )
     return ntk;
   }
 
+  // ---- bit-serial PIM microkernels -------------------------------------
+  // These mirror the loop bodies of common bit-serial PIM workloads
+  // (comparison, ML activation, absolute value, compare-select, compression,
+  // and a small ALU). Each is one bit-slice, i.e. the body of the loop that
+  // sweeps the bit index.
+
+  // equality accumulate: eq_out = eq_in & !(a ^ b)
+  if ( key == "eq" )
+  {
+    ntk_t ntk;
+    const auto a = ntk.create_pi();
+    const auto b = ntk.create_pi();
+    const auto eq_in = ntk.create_pi();
+    const auto diff = ntk.create_xor( a, b );
+    ntk.create_po( ntk.create_and( eq_in, ntk.create_not( diff ) ) );
+    return ntk;
+  }
+
+  // ReLU bit-slice: out = x & !sign
+  if ( key == "relu" )
+  {
+    ntk_t ntk;
+    const auto x = ntk.create_pi();
+    const auto sign = ntk.create_pi();
+    ntk.create_po( ntk.create_and( x, ntk.create_not( sign ) ) );
+    return ntk;
+  }
+
+  // two's-complement absolute value bit-slice: conditionally negate, then
+  // propagate the +1 as a carry.  y = x ^ sign; sum = y ^ c; cout = y & c
+  if ( key == "abs" )
+  {
+    ntk_t ntk;
+    const auto x = ntk.create_pi();
+    const auto sign = ntk.create_pi();
+    const auto c = ntk.create_pi();
+    const auto y = ntk.create_xor( x, sign );
+    ntk.create_po( ntk.create_xor( y, c ) );
+    ntk.create_po( ntk.create_and( y, c ) );
+    return ntk;
+  }
+
+  // compare-and-select bit-slice: emit min and max given an "a greater" flag
+  if ( key == "minmax" )
+  {
+    ntk_t ntk;
+    const auto a = ntk.create_pi();
+    const auto b = ntk.create_pi();
+    const auto g = ntk.create_pi();
+    auto const ite = [&]( auto s, auto t, auto f ) {
+      return ntk.create_or( ntk.create_and( s, t ), ntk.create_and( ntk.create_not( s ), f ) );
+    };
+    ntk.create_po( ite( g, b, a ) ); // min
+    ntk.create_po( ite( g, a, b ) ); // max
+    return ntk;
+  }
+
+  // 4:2 compressor: two chained full adders (5 inputs -> 3 outputs)
+  if ( key == "csa42" )
+  {
+    ntk_t ntk;
+    const auto x1 = ntk.create_pi();
+    const auto x2 = ntk.create_pi();
+    const auto x3 = ntk.create_pi();
+    const auto x4 = ntk.create_pi();
+    const auto cin = ntk.create_pi();
+    const auto [s1, c1] = mockturtle::full_adder( ntk, x1, x2, x3 );
+    const auto [sum, carry] = mockturtle::full_adder( ntk, s1, x4, cin );
+    ntk.create_po( sum );
+    ntk.create_po( carry );
+    ntk.create_po( c1 );
+    return ntk;
+  }
+
+  // 1-bit ALU: select among AND / OR / XOR / ADD with two opcode bits
+  if ( key == "alu1" )
+  {
+    ntk_t ntk;
+    const auto a = ntk.create_pi();
+    const auto b = ntk.create_pi();
+    const auto cin = ntk.create_pi();
+    const auto s0 = ntk.create_pi();
+    const auto s1 = ntk.create_pi();
+    auto const ite = [&]( auto s, auto t, auto f ) {
+      return ntk.create_or( ntk.create_and( s, t ), ntk.create_and( ntk.create_not( s ), f ) );
+    };
+    const auto op_and = ntk.create_and( a, b );
+    const auto op_or = ntk.create_or( a, b );
+    const auto op_xor = ntk.create_xor( a, b );
+    const auto [sum, cout] = mockturtle::full_adder( ntk, a, b, cin );
+    const auto lo = ite( s0, op_or, op_and ); // s1=0: s0 ? OR  : AND
+    const auto hi = ite( s0, sum, op_xor );   // s1=1: s0 ? ADD : XOR
+    ntk.create_po( ite( s1, hi, lo ) );
+    ntk.create_po( cout );
+    return ntk;
+  }
+
   bool const is_add = key.starts_with( "add" );
   bool const is_mul = key.starts_with( "mul" );
   bool const is_pop = key.starts_with( "pop" );

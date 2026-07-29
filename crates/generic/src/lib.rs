@@ -98,7 +98,6 @@ pub fn generic_compiler_entrypoint<CT: CellType, C: OperationCost<CT>>(
             n => n as usize,
         },
         settings.candidate_selector,
-        settings.mode,
         cost.clone(),
         disjunct_input_output,
     )

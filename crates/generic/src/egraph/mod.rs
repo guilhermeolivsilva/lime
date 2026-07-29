@@ -9,7 +9,7 @@ use lime_generic_def::CellType;
 
 use crate::{
     ArchitectureMeta,
-    compilation::{CandidateSelection, CompilationMode},
+    compilation::CandidateSelection,
     cost::OperationCost,
     egraph::{
         analysis::LimeAnalysis,
@@ -91,7 +91,6 @@ pub fn rewriting_receiver<CT: CellType, C: OperationCost<CT>>(
     size_factor: usize,
     num_candidates: usize,
     candidate_selection: CandidateSelection,
-    compilation_mode: CompilationMode,
     cost: C,
     disjunct_input_output: bool,
 ) -> impl Receiver<Gate = UntypedNetwork, Result = (Vec<Network<UntypedNetwork>>, RewritingStatistics)>
@@ -99,6 +98,26 @@ pub fn rewriting_receiver<CT: CellType, C: OperationCost<CT>>(
     EGraph::<UntypedNetworkLanguage, LimeAnalysis>::default().map(move |(egraph, mut outputs)| {
         eprintln!("rewriting to size {size_factor}");
         let rules = create_rewrites(&arch);
+
+        // Capture the pre-rewrite (input) network before saturation. On the
+        // pristine e-graph every e-class holds exactly the original e-node, so
+        // this extraction reproduces the hand-authored structure verbatim. It is
+        // injected as a guaranteed compile-off candidate below, so the selected
+        // program can never be worse than the no-rewriting baseline -- the fix
+        // for heavily-shared kernels (e.g. kogge-stone) where saturate+extract
+        // loses the original cross-output sharing and inflates the op count.
+        let baseline_ntk = if matches!(
+            strategy,
+            RewritingStrategy::Perturbed | RewritingStrategy::KBest
+        ) {
+            Some(
+                Extractor::new(&egraph, AstDepth)
+                    .send(NetworkReceiver::default(), outputs.iter().cloned())
+                    .unwrap(),
+            )
+        } else {
+            None
+        };
 
         let t_runner = Instant::now();
         let mut egraph = if !matches!(strategy, RewritingStrategy::None) {
@@ -129,14 +148,13 @@ pub fn rewriting_receiver<CT: CellType, C: OperationCost<CT>>(
         eprintln!("Trimmed to size {}", egraph.total_number_of_nodes());
 
         let t_extractor = Instant::now();
-        let ntks = match strategy {
+        let mut ntks = match strategy {
             RewritingStrategy::Compiling | RewritingStrategy::CompilingMemusage => {
                 let extractor = OptExtractor::new(
                     &egraph,
                     CompilingCostFunction {
                         arch,
                         candidate_selection,
-                        mode: compilation_mode,
                         cost,
                         disjunct_input_output,
                         memusage: matches!(strategy, RewritingStrategy::CompilingMemusage),
@@ -243,6 +261,12 @@ pub fn rewriting_receiver<CT: CellType, C: OperationCost<CT>>(
                     .unwrap(),
             ],
         };
+        // Compile-off fallback: append the pre-rewrite network so the downstream
+        // "compile every candidate, keep the cheapest" selection is guaranteed to
+        // be no worse than the no-rewriting baseline.
+        if let Some(baseline_ntk) = baseline_ntk {
+            ntks.push(baseline_ntk);
+        }
         let t_extractor = (Instant::now() - t_extractor).as_millis() as u64;
         eprintln!("t-extractor: {t_extractor}");
 
