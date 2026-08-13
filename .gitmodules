@@ -1,4 +1,4 @@
 [submodule "eggmock"]
 	path = eggmock
-	url = https://github.com/jungnitz/eggmock.git
+	url = https://github.com/joaopaulocl/eggmock.git
 	branch = dev
