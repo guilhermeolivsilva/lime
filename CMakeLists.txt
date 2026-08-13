@@ -4,7 +4,8 @@ project(lime)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 set(CMAKE_CXX_STANDARD 20)
 
-add_subdirectory(mockturtle)
+set(EGGMOCK_EXAMPLES OFF)
+add_subdirectory(eggmock)
 
 include(FetchContent)
 FetchContent_Declare(
@@ -14,13 +15,19 @@ FetchContent_Declare(
 )
 FetchContent_MakeAvailable(Corrosion)
 
-corrosion_import_crate(MANIFEST_PATH rs/Cargo.toml)
+corrosion_import_crate(MANIFEST_PATH Cargo.toml)
 
 add_library(lime_base src/utils.cpp)
-target_link_libraries(lime_base PUBLIC mockturtle lime_rs)
+target_link_libraries(lime_base PUBLIC eggmock lime_rs)
 
 add_executable(lime src/main.cpp)
 target_link_libraries(lime PRIVATE lime_base)
 
+add_executable(mockturtle_equiv_example src/mockturtle_equiv_example.cpp)
+target_link_libraries(mockturtle_equiv_example PRIVATE eggmock)
+
 add_executable(lime_ambit_benchmark src/ambit_benchmark_main.cpp)
 target_link_libraries(lime_ambit_benchmark PRIVATE lime_base)
+
+add_executable(lime_gp_benchmark src/gp_benchmark_main.cpp)
+target_link_libraries(lime_gp_benchmark PRIVATE lime_base)

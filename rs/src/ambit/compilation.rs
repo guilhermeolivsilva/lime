@@ -1,91 +1,138 @@
 use super::{
-    Architecture, BitwiseOperand, BitwiseRow, Program, ProgramState, Row, SingleRowAddress,
+    Address, Architecture, BitwiseOperand, Program, ProgramState, SingleRowAddress,
+    optimization::optimize,
 };
-use crate::ambit::optimization::optimize;
-use eggmock::{Id, MigNode, Node, ProviderWithBackwardEdges, Signal};
-use rustc_hash::FxHashSet;
+use crate::ambit::rows::Row;
+use eggmock::{Id, Mig, Network, Node, Signal};
+use rustc_hash::{FxHashMap, FxHashSet};
+use std::cmp::max;
+
+pub struct CompilationState<'a, 'n> {
+    network: &'n Network<Mig>,
+    /// contains all not yet computed network nodes that can be immediately computed (i.e. all
+    /// inputs of the node are already computed)
+    candidates: FxHashSet<(Id, Node<Mig>)>,
+    program: ProgramState<'a>,
+
+    outputs: FxHashSet<Id>,
+    leftover_use_count: FxHashMap<Id, usize>,
+}
 
 pub fn compile<'a>(
     architecture: &'a Architecture,
-    network: &impl ProviderWithBackwardEdges<Node = MigNode>,
-) -> Program<'a> {
+    network: &Network<Mig>,
+) -> Result<Program<'a>, &'static str> {
     let mut state = CompilationState::new(architecture, network);
-    while let Some((id, node)) = state.candidates.iter().next() {
-        state.compute(*id, *node)
-    }
-
-    let mut free_dcc = None;
-    let mut free_dcc_i = None;
-    for (i, output) in network.outputs().enumerate() {
-        let dcc_row = state
-            .program
-            .rows()
-            .get_rows(output)
-            .find_map(|row| match row {
-                Row::Bitwise(BitwiseRow::DCC(dcc)) => Some(dcc),
-                _ => None,
-            });
-        if let Some(dcc_row) = dcc_row {
-            free_dcc = Some(dcc_row);
-            free_dcc_i = Some(i);
-            state
-                .program
-                .signal_copy(output, SingleRowAddress::Out(i as u64), dcc_row);
+    let mut max_cand_size = 0;
+    while !state.candidates.is_empty() {
+        max_cand_size = max(max_cand_size, state.candidates.len());
+        let (id, node, _, _, _) = state
+            .candidates
+            .iter()
+            .copied()
+            .map(|(id, node)| {
+                let outputs = state.network.node_outputs(id).len();
+                let output = state
+                    .network
+                    .outputs()
+                    .iter()
+                    .any(|out| out.node_id() == id);
+                let not_present = node
+                    .inputs()
+                    .iter()
+                    .map(|signal| {
+                        let present = state
+                            .program
+                            .rows()
+                            .get_rows(*signal)
+                            .any(|row| matches!(row, Row::Bitwise(_)));
+                        !present as u8
+                    })
+                    .sum::<u8>();
+                (id, node, not_present, outputs, output)
+            })
+            .min_by_key(|(_, _, not_present, outputs, output)| (*not_present, *outputs, !output))
+            .unwrap();
+        if state.outputs.contains(&id) {
+            for (output, signal) in network.outputs().iter().enumerate() {
+                if signal.node_id() != id {
+                    continue;
+                }
+                if signal.is_inverted() {
+                    state.compute(id, node, None);
+                    state.program.signal_copy(
+                        *signal,
+                        SingleRowAddress::Out(output as u64),
+                        state.program.rows().get_free_dcc().unwrap_or(0),
+                    );
+                } else {
+                    state.compute(id, node, Some(Address::Out(output as u64)));
+                }
+            }
+            state.outputs.remove(&id);
+            let leftover_uses = *state.leftover_use_count(id);
+            if leftover_uses == 1 {
+                state.program.free_id_rows(id);
+            }
+        } else {
+            state.compute(id, node, None);
         }
     }
-    let free_dcc = free_dcc.unwrap_or(0);
-
-    for (i, output) in network.outputs().enumerate() {
-        if free_dcc_i == Some(i) {
-            // already copied in the previous loop
+    // outputs that are directly derived from inputs will not be computed by the loop above
+    // let's do that here
+    for (idx, output_sig) in network.outputs().iter().enumerate() {
+        if !state.outputs.contains(&output_sig.node_id()) {
             continue;
         }
         state
             .program
-            .signal_copy(output, SingleRowAddress::Out(i as u64), free_dcc);
+            .signal_copy(*output_sig, SingleRowAddress::Out(idx as u64), 0);
     }
-
     let mut program = state.program.into();
     optimize(&mut program);
-    program
+    Ok(program)
 }
 
-pub struct CompilationState<'a, 'n, P> {
-    network: &'n P,
-    candidates: FxHashSet<(Id, MigNode)>,
-    program: ProgramState<'a>,
-}
-
-impl<'a, 'n, P: ProviderWithBackwardEdges<Node = MigNode>> CompilationState<'a, 'n, P> {
-    pub fn new(architecture: &'a Architecture, network: &'n P) -> Self {
+impl<'a, 'n> CompilationState<'a, 'n> {
+    pub fn new(architecture: &'a Architecture, network: &'n Network<Mig>) -> Self {
         let mut candidates = FxHashSet::default();
         // check all parents of leafs whether they have only leaf children, in which case they are
         // candidates
-        for leaf in network.leafs() {
-            for candidate_id in network.node_outputs(leaf) {
+        for leaf in network.leaves() {
+            for candidate_signal in network.node_outputs(*leaf) {
+                let candidate_id = candidate_signal.node_id();
                 let candidate = network.node(candidate_id);
                 if candidate
                     .inputs()
                     .iter()
-                    .all(|signal| network.node(signal.node_id()).is_leaf())
+                    .all(|signal| network.node(signal.node_id()).inputs().is_empty())
                 {
-                    candidates.insert((candidate_id, candidate));
+                    candidates.insert((candidate_id, *candidate));
                 }
             }
         }
         let program = ProgramState::new(architecture, network);
+        let outputs = network.outputs().iter().map(|sig| sig.node_id()).collect();
         Self {
             network,
             candidates,
             program,
+            outputs,
+            leftover_use_count: FxHashMap::default(),
         }
     }
 
-    pub fn compute(&mut self, id: Id, node: MigNode) {
+    pub fn leftover_use_count(&mut self, id: Id) -> &mut usize {
+        self.leftover_use_count.entry(id).or_insert_with(|| {
+            self.network.node_outputs(id).len() + self.outputs.contains(&id) as usize
+        })
+    }
+
+    pub fn compute(&mut self, id: Id, node: Node<Mig>, out_address: Option<Address>) {
         if !self.candidates.remove(&(id, node)) {
             panic!("not a candidate");
         }
-        let MigNode::Maj(mut signals) = node else {
+        let Node::Gate(Mig::Maj(mut signals)) = node else {
             panic!("can only compute majs")
         };
 
@@ -99,7 +146,8 @@ impl<'a, 'n, P: ProviderWithBackwardEdges<Node = MigNode>> CompilationState<'a, 
                 .expect("maj has to have 3 operands");
             let (matches, match_no) = self.get_mapping(&mut signals, operands);
             let dcc_cost = self.optimize_dcc_usage(&mut signals, operands, &matches);
-            let cost = 3 - match_no + dcc_cost;
+            let spilling_cost = self.spilling_cost(operands, &matches);
+            let cost = 3.0 - match_no as f32 + dcc_cost as f32 + 0.5 * spilling_cost as f32;
             let is_opt = match &opt {
                 None => true,
                 Some((opt_no, _, _, _)) => *opt_no > cost,
@@ -135,17 +183,35 @@ impl<'a, 'n, P: ProviderWithBackwardEdges<Node = MigNode>> CompilationState<'a, 
         }
 
         // all signals are in place, now we can perform the MAJ operation
-        self.program.maj(maj_id, Signal::new(id, false));
+        self.program
+            .maj(maj_id, Signal::new(id, false), out_address);
+
+        // free up rows if possible
+        // (1) for the MAJ-signal
+        if *self.leftover_use_count(id) == 0 {
+            self.program.free_id_rows(id);
+        }
+        // (2) for the input signals
+        'outer: for i in 0..3 {
+            // decrease use count only once per id
+            for j in 0..i {
+                if signals[i].node_id() == signals[j].node_id() {
+                    continue 'outer;
+                }
+            }
+            *self.leftover_use_count(signals[i].node_id()) -= 1
+        }
 
         // lastly, determine new candidates
-        for parent_id in self.network.node_outputs(id) {
+        for parent_signal in self.network.node_outputs(id) {
+            let parent_id = parent_signal.node_id();
             let parent_node = self.network.node(parent_id);
             if parent_node
                 .inputs()
                 .iter()
                 .all(|s| self.program.rows().contains_id(s.node_id()))
             {
-                self.candidates.insert((parent_id, parent_node));
+                self.candidates.insert((parent_id, *parent_node));
             }
         }
     }
@@ -155,7 +221,7 @@ impl<'a, 'n, P: ProviderWithBackwardEdges<Node = MigNode>> CompilationState<'a, 
         signals: &mut [Signal; 3],
         operands: &[BitwiseOperand; 3],
         matching: &[bool; 3],
-    ) -> usize {
+    ) -> i32 {
         // first, try using a DCC row for all non-matching rows that require inversion
         let mut dcc_adjusted = [false; 3];
         let mut changed = true;
@@ -193,6 +259,35 @@ impl<'a, 'n, P: ProviderWithBackwardEdges<Node = MigNode>> CompilationState<'a, 
             if self.program.rows().get_rows(*signal).next().is_none() {
                 cost += 1
             }
+        }
+        cost
+    }
+
+    fn spilling_cost(&self, operands: &[BitwiseOperand; 3], matching: &[bool; 3]) -> i32 {
+        let mut cost = 0;
+        for i in 0..3 {
+            if matching[i] {
+                continue;
+            }
+            let Some(_signal) = self
+                .program
+                .rows()
+                .get_row_signal(Row::Bitwise(operands[i].row()))
+            else {
+                continue;
+            };
+            cost += 1
+            // // signal and inverted signal not present somewhere else
+            // if self.program.rows().get_rows(signal).count() < 2
+            //     && self
+            //         .program
+            //         .rows()
+            //         .get_rows(signal.invert())
+            //         .next()
+            //         .is_none()
+            // {
+            //     cost += 1
+            // }
         }
         cost
     }

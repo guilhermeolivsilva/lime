@@ -1,11 +1,11 @@
 use super::{Architecture, BitwiseOperand, BitwiseRow, Row, Rows};
-use eggmock::{MigNode, ProviderWithBackwardEdges, Signal};
+use eggmock::{Id, Mig, Network, Signal};
 use std::fmt::{Display, Formatter};
 use std::ops::{Deref, DerefMut};
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Address {
-    In(u64),
+    In(u32),
     Out(u64),
     Spill(u32),
     Const(bool),
@@ -14,7 +14,7 @@ pub enum Address {
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum SingleRowAddress {
-    In(u64),
+    In(u32),
     Out(u64),
     Spill(u32),
     Const(bool),
@@ -42,7 +42,7 @@ pub struct Program<'a> {
 #[derive(Debug, Clone)]
 pub struct ProgramState<'a> {
     program: Program<'a>,
-    rows: Rows,
+    rows: Rows<'a>,
 }
 
 impl<'a> Program<'a> {
@@ -58,7 +58,7 @@ impl Instruction {
     pub fn used_addresses<'a>(
         &self,
         architecture: &'a Architecture,
-    ) -> impl Iterator<Item = SingleRowAddress> + 'a {
+    ) -> impl Iterator<Item = SingleRowAddress> + 'a + use<'a> {
         let from = match self {
             Instruction::AAP(from, _) => from,
             Instruction::AP(op) => op,
@@ -88,11 +88,10 @@ impl Instruction {
         &self,
         architecture: &'a Architecture,
     ) -> impl Iterator<Item = Row> + 'a {
-        let first = match self {
+        let first = *match self {
             Instruction::AP(a) => a,
             Instruction::AAP(a, _) => a,
-        }
-        .clone();
+        };
         let first = match first {
             Address::Bitwise(BitwiseAddress::Multiple(idx)) => {
                 architecture.multi_activations[idx].as_slice()
@@ -114,23 +113,23 @@ impl Instruction {
 }
 
 impl<'a> ProgramState<'a> {
-    pub fn new(
-        architecture: &'a Architecture,
-        network: &impl ProviderWithBackwardEdges<Node = MigNode>,
-    ) -> Self {
+    pub fn new(architecture: &'a Architecture, network: &Network<Mig>) -> Self {
         Self {
             program: Program::new(architecture, Vec::new()),
-            rows: Rows::new(network),
+            rows: Rows::new(network, architecture),
         }
     }
 
-    pub fn maj(&mut self, op: usize, out_signal: Signal) {
+    pub fn maj(&mut self, op: usize, out_signal: Signal, out_address: Option<Address>) {
         let operands = &self.architecture.multi_activations[op];
         for operand in operands {
             self.set_signal(SingleRowAddress::Bitwise(*operand), out_signal);
         }
-        self.instructions
-            .push(Instruction::AP(BitwiseAddress::Multiple(op).into()));
+        let instruction = match out_address {
+            Some(out) => Instruction::AAP(BitwiseAddress::Multiple(op).into(), out),
+            None => Instruction::AP(BitwiseAddress::Multiple(op).into()),
+        };
+        self.instructions.push(instruction)
     }
 
     pub fn signal_copy(&mut self, signal: Signal, target: SingleRowAddress, intermediate_dcc: u8) {
@@ -226,7 +225,11 @@ impl<'a> ProgramState<'a> {
         }
     }
 
-    pub fn rows(&self) -> &Rows {
+    pub fn free_id_rows(&mut self, id: Id) {
+        self.rows.free_id_rows(id);
+    }
+
+    pub fn rows(&self) -> &Rows<'_> {
         &self.rows
     }
 }
@@ -245,7 +248,7 @@ impl Address {
     pub fn row_addresses<'a>(
         &self,
         architecture: &'a Architecture,
-    ) -> impl Iterator<Item = SingleRowAddress> + 'a {
+    ) -> impl Iterator<Item = SingleRowAddress> + use<'a> {
         let single = self.as_single_row().into_iter();
         let multi = match self {
             Address::Bitwise(BitwiseAddress::Multiple(i)) => {
@@ -367,21 +370,21 @@ impl Display for Program<'_> {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         let write_operand = |f: &mut Formatter<'_>, o: &BitwiseOperand| -> std::fmt::Result {
             match o {
-                BitwiseOperand::T(t) => write!(f, "T{}", t),
+                BitwiseOperand::T(t) => write!(f, "T{t}"),
                 BitwiseOperand::DCC { inverted, index } => {
                     if *inverted {
-                        write!(f, "~DCC{}", index)
+                        write!(f, "~DCC{index}")
                     } else {
-                        write!(f, "DCC{}", index)
+                        write!(f, "DCC{index}")
                     }
                 }
             }
         };
         let write_address = |f: &mut Formatter<'_>, a: &Address| -> std::fmt::Result {
             match a {
-                Address::In(i) => write!(f, "I{}", i),
-                Address::Out(i) => write!(f, "O{}", i),
-                Address::Spill(i) => write!(f, "S{}", i),
+                Address::In(i) => write!(f, "I{i}"),
+                Address::Out(i) => write!(f, "O{i}"),
+                Address::Spill(i) => write!(f, "S{i}"),
                 Address::Const(c) => write!(f, "C{}", if *c { "1" } else { "0" }),
                 Address::Bitwise(b) => match b {
                     BitwiseAddress::Single(o) => write_operand(f, o),

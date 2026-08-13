@@ -1,19 +1,15 @@
-use eggmock::egg::{CostFunction, Id};
-use eggmock::{EggIdToSignal, MigLanguage, MigNode, NetworkLanguage, Provider, Signal};
-use either::Either;
-use rustc_hash::FxHashMap;
-use std::cell::RefCell;
-use std::cmp::{max, Ordering};
-use std::iter;
-use std::ops::{Deref, Index};
-use std::rc::Rc;
-use super::{compile, Architecture};
+use super::Architecture;
+use crate::ambit::compilation::compile;
+use crate::opt_extractor::{Choices, OptCostFunction};
+use eggmock::egg::{Analysis, EClass, Language};
+use eggmock::{EggExt, MigLanguage, NetworkLanguage, NetworkReceiver, Signal};
+use std::cmp::Ordering;
 
 pub struct CompilingCostFunction<'a> {
-    pub architecture: &'a Architecture
+    pub architecture: &'a Architecture,
 }
 
-#[derive(Debug, Default, Eq, PartialEq)]
+#[derive(Debug, Clone, Default, Eq, PartialEq)]
 pub enum NotNesting {
     #[default]
     NotANot,
@@ -21,174 +17,55 @@ pub enum NotNesting {
     NestedNots,
 }
 
-#[derive(Debug)]
-pub struct StackedPartialGraph {
-    nodes: Vec<Rc<FxHashMap<Id, MigLanguage>>>,
-    first_free_id: usize,
-    root: MigLanguage,
-}
-
-#[derive(Debug)]
-pub struct CollapsedPartialGraph {
-    nodes: Rc<FxHashMap<Id, MigLanguage>>,
-    first_free_id: usize,
-    root_id: Id,
-}
-
-impl StackedPartialGraph {
-    pub fn leaf(node: MigLanguage) -> Self {
-        Self {
-            nodes: Vec::new(),
-            first_free_id: 0,
-            root: node,
-        }
-    }
-    pub fn new(
-        root: MigLanguage,
-        child_graphs: impl IntoIterator<Item=Rc<CollapsedPartialGraph>>,
-    ) -> Self {
-        let mut nodes = Vec::new();
-        let mut first_free_id = 0;
-        for graph in child_graphs {
-            nodes.push(graph.nodes.clone());
-            first_free_id = max(first_free_id, graph.first_free_id);
-        }
-        Self {
-            nodes,
-            first_free_id,
-            root,
-        }
-    }
-    pub fn collapse(&self, real_id: Id) -> CollapsedPartialGraph {
-        let mut nodes: FxHashMap<Id, MigLanguage> = FxHashMap::default();
-        let first_free_id = max(self.first_free_id, usize::from(real_id));
-        nodes.extend(
-            self.nodes
-                .iter()
-                .flat_map(|map| map.iter().map(|(id, node)| (*id, node.clone()))),
-        );
-        nodes.insert(real_id, self.root.clone());
-        CollapsedPartialGraph {
-            nodes: Rc::new(nodes),
-            first_free_id,
-            root_id: real_id,
-        }
-    }
-}
-
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct CompilingCost {
-    partial: RefCell<Either<StackedPartialGraph, Rc<CollapsedPartialGraph>>>,
     not_nesting: NotNesting,
     program_cost: usize,
 }
 
-impl CostFunction<MigLanguage> for CompilingCostFunction<'_> {
-    type Cost = Rc<CompilingCost>;
+impl<A: Analysis<MigLanguage>> OptCostFunction<MigLanguage, A> for CompilingCostFunction<'_> {
+    type Cost = CompilingCost;
 
-    fn cost<C>(&mut self, enode: &MigLanguage, mut costs: C) -> Self::Cost
-    where
-        C: FnMut(Id) -> Self::Cost,
-    {
-        let root = enode.clone();
-        let cost = match enode {
-            MigLanguage::False | MigLanguage::Input(_) => CompilingCost::leaf(root),
-            MigLanguage::Not(id) => {
-                let cost = costs(*id);
-
-                let nesting = if cost.not_nesting == NotNesting::NotANot {
-                    NotNesting::FirstNot
-                } else {
-                    NotNesting::NestedNots
-                };
-                CompilingCost::with_children(self.architecture, root, iter::once((*id, cost)), nesting)
-            }
-            MigLanguage::Maj(children) => CompilingCost::with_children(
-                self.architecture,
-                root,
-                children.map(|id| (id, costs(id))),
-                NotNesting::NotANot,
-            ),
-        };
-        Rc::new(cost)
-    }
-}
-
-impl CompilingCost {
-    pub fn leaf(root: MigLanguage) -> Self {
-        Self {
-            partial: RefCell::new(Either::Left(StackedPartialGraph::leaf(root))),
-            not_nesting: NotNesting::NotANot,
-            program_cost: 0,
+    fn cost(
+        &mut self,
+        eclass: &EClass<MigLanguage, A::Data>,
+        enode: &MigLanguage,
+        choices: &Choices<Self, MigLanguage, A>,
+    ) -> Option<Self::Cost> {
+        if enode.children().contains(&eclass.id) {
+            return None;
         }
-    }
-    pub fn with_children(
-        architecture: &Architecture,
-        root: MigLanguage,
-        child_costs: impl IntoIterator<Item=(Id, Rc<CompilingCost>)>,
-        not_nesting: NotNesting,
-    ) -> Self {
-        let child_graphs = child_costs
-            .into_iter()
-            .map(|(id, cost)| cost.collapsed_graph(id));
-        let partial_graph = StackedPartialGraph::new(root, child_graphs);
-        let program_cost = compile(architecture, &partial_graph.with_backward_edges()).instructions.len();
-        Self {
-            partial: RefCell::new(Either::Left(partial_graph)),
-            not_nesting,
-            program_cost,
-        }
-    }
-    pub fn collapsed_graph(&self, id: Id) -> Rc<CollapsedPartialGraph> {
-        let mut partial = self.partial.borrow_mut();
-        let stacked = match partial.deref() {
-            Either::Left(stacked) => stacked,
-            Either::Right(collapsed) => {
-                assert_eq!(collapsed.root_id, id);
-                return collapsed.clone();
+
+        let not_nesting = if let MigLanguage::Not(id) = enode {
+            let prev_cost = &choices.find_best(*id).expect("should be present").0;
+            if prev_cost.not_nesting == NotNesting::NotANot {
+                NotNesting::FirstNot
+            } else {
+                NotNesting::NestedNots
             }
-        };
-        let collapsed = Rc::new(stacked.collapse(id));
-        *partial = Either::Right(collapsed.clone());
-        collapsed
-    }
-}
-
-impl StackedPartialGraph {
-    pub fn get_root_id(&self) -> Id {
-        Id::from(self.first_free_id + 1)
-    }
-}
-
-impl Index<Id> for StackedPartialGraph {
-    type Output = MigLanguage;
-
-    fn index(&self, index: Id) -> &Self::Output {
-        if index == self.get_root_id() {
-            &self.root
         } else {
-            self.nodes.iter().filter_map(|m| m.get(&index)).next().unwrap()
-        }
-    }
-}
+            NotNesting::NotANot
+        };
 
-impl Provider for StackedPartialGraph {
-    type Node = MigNode;
+        let mut ntk = choices.send(NetworkReceiver::default(), enode.children().iter().copied())?;
+        let output = match enode.to_node(|_, idx| ntk.outputs()[idx]) {
+            Some(node) => Signal::new(ntk.add(node), false),
+            None => !ntk.outputs()[0], // NOT
+        };
+        ntk.set_outputs(vec![output]);
 
-    fn outputs(&self) -> impl Iterator<Item=Signal> {
-        iter::once(self.to_signal(self.get_root_id()))
-    }
-
-    fn node(&self, id: eggmock::Id) -> Self::Node {
-        self[Id::from(id)]
-            .to_node(|id| self.to_signal(id))
-            .expect("id should point to a non-not node")
+        let program = compile(self.architecture, &ntk).ok()?;
+        Some(CompilingCost {
+            not_nesting,
+            program_cost: program.instructions.len(),
+        })
     }
 }
 
 impl PartialEq for CompilingCost {
     fn eq(&self, other: &Self) -> bool {
-        if other.not_nesting == NotNesting::NestedNots && self.not_nesting == NotNesting::NestedNots {
+        if other.not_nesting == NotNesting::NestedNots && self.not_nesting == NotNesting::NestedNots
+        {
             true
         } else {
             self.program_cost.eq(&other.program_cost)

@@ -10,11 +10,9 @@ use std::time::Instant;
 use self::compilation::compile;
 use self::extraction::CompilingCostFunction;
 
-use eggmock::egg::{rewrite, EGraph, Extractor, Id, Rewrite, Runner};
-use eggmock::{
-    Mig, MigLanguage, MigNode, MigReceiverFFI, Provider, Receiver, ReceiverFFI, Rewriter,
-    RewriterFFI,
-};
+use crate::opt_extractor::OptExtractor;
+use eggmock::egg::{EGraph, Rewrite, Runner, rewrite};
+use eggmock::{EggExt, Mig, MigLanguage, Network, NetworkReceiver, Receiver, ReceiverFFI};
 use program::*;
 use rows::*;
 
@@ -73,7 +71,7 @@ static ARCHITECTURE: LazyLock<Architecture> = LazyLock::new(|| {
             vec![T(1), T(2), T(3)],
             vec![
                 DCC {
-                    index: 0,
+                    index: 1,
                     inverted: false,
                 },
                 T(1),
@@ -81,7 +79,7 @@ static ARCHITECTURE: LazyLock<Architecture> = LazyLock::new(|| {
             ],
             vec![
                 DCC {
-                    index: 0,
+                    index: 1,
                     inverted: false,
                 },
                 T(0),
@@ -129,16 +127,9 @@ struct CompilingReceiverResult<'a> {
     t_compiler: u128,
 }
 
-#[ouroboros::self_referencing]
 struct CompilerOutput<'a> {
     graph: EGraph<MigLanguage, ()>,
-    #[borrows(graph)]
-    #[covariant]
-    ntk: (
-        Extractor<'this, CompilingCostFunction<'a>, MigLanguage, ()>,
-        Vec<Id>,
-    ),
-    #[borrows(ntk)]
+    ntk: Network<Mig>,
     program: Program<'a>,
 }
 
@@ -146,46 +137,47 @@ fn compiling_receiver<'a>(
     architecture: &'a Architecture,
     rules: &'a [Rewrite<MigLanguage, ()>],
     settings: CompilerSettings,
-) -> impl Receiver<Result = CompilingReceiverResult<'a>, Node = MigNode> + 'a {
-    EGraph::<MigLanguage, _>::new(()).map(move |(graph, outputs)| {
-        let t_runner = std::time::Instant::now();
-        let runner = Runner::default().with_egraph(graph).run(rules);
-        let t_runner = t_runner.elapsed().as_millis();
-        if settings.verbose {
-            println!("== Runner Report");
-            runner.print_report();
+) -> impl Receiver<Result = CompilingReceiverResult<'a>, Gate = Mig> + 'a {
+    EGraph::<MigLanguage, _>::new(()).map(move |(mut graph, outputs)| {
+        let t_runner = if settings.rewrite {
+            let t_runner = std::time::Instant::now();
+            let runner = Runner::default().with_egraph(graph).run(rules);
+            let t_runner = t_runner.elapsed().as_millis();
+            if settings.verbose {
+                println!("== Runner Report");
+                runner.print_report();
+            }
+            graph = runner.egraph;
+            t_runner
+        } else {
+            0
+        };
+
+        // Extract Network
+        let start_time = Instant::now();
+        let extractor = OptExtractor::new(&graph, CompilingCostFunction { architecture });
+        let t_extractor = start_time.elapsed().as_millis();
+        let network = extractor
+            .choices()
+            .send(NetworkReceiver::default(), outputs)
+            .unwrap();
+
+        // Compile Program
+        let start_time = Instant::now();
+        let program = compile(architecture, &network).expect("network should be compilable");
+        let t_compiler = start_time.elapsed().as_millis();
+        if settings.print_program || settings.verbose {
+            if settings.verbose {
+                println!("== Program")
+            }
+            println!("{program}");
         }
-        let graph = runner.egraph;
 
-        let mut t_extractor = 0;
-        let mut t_compiler = 0;
-
-        let output = CompilerOutput::new(
+        let output = CompilerOutput {
             graph,
-            |graph| {
-                let start_time = Instant::now();
-                let extractor = Extractor::new(
-                    &graph,
-                    CompilingCostFunction {
-                        architecture: &architecture,
-                    },
-                );
-                t_extractor = start_time.elapsed().as_millis();
-                (extractor, outputs)
-            },
-            |ntk| {
-                let start_time = Instant::now();
-                let program = compile(architecture, &ntk.with_backward_edges());
-                t_compiler = start_time.elapsed().as_millis();
-                if settings.print_program || settings.verbose {
-                    if settings.verbose {
-                        println!("== Program")
-                    }
-                    println!("{program}");
-                }
-                program
-            },
-        );
+            ntk: network,
+            program,
+        };
         if settings.verbose {
             println!("== Timings");
             println!("t_runner: {t_runner}ms");
@@ -206,32 +198,7 @@ fn compiling_receiver<'a>(
 struct CompilerSettings {
     print_program: bool,
     verbose: bool,
-}
-
-struct AmbitRewriter(CompilerSettings);
-
-impl Rewriter for AmbitRewriter {
-    type Network = Mig;
-    type Intermediate = CompilingReceiverResult<'static>;
-
-    fn create_receiver(
-        &mut self,
-    ) -> impl Receiver<Node = MigNode, Result = CompilingReceiverResult<'static>> + 'static {
-        compiling_receiver(&*ARCHITECTURE, REWRITE_RULES.as_slice(), self.0)
-    }
-
-    fn rewrite(
-        self,
-        result: CompilingReceiverResult<'static>,
-        output: impl Receiver<Node = MigNode, Result = ()>,
-    ) {
-        result.output.borrow_ntk().send(output);
-    }
-}
-
-#[no_mangle]
-extern "C" fn ambit_rewriter(settings: CompilerSettings) -> MigReceiverFFI<RewriterFFI<Mig>> {
-    RewriterFFI::new(AmbitRewriter(settings))
+    rewrite: bool,
 }
 
 #[repr(C)]
@@ -247,20 +214,40 @@ struct CompilerStatistics {
     t_compiler: u64,
 }
 
-#[no_mangle]
-extern "C" fn ambit_compile(settings: CompilerSettings) -> MigReceiverFFI<CompilerStatistics> {
+#[unsafe(no_mangle)]
+extern "C" fn ambit_rewrite_ffi<'a>(
+    settings: CompilerSettings,
+    receiver: ReceiverFFI<'a, ()>,
+) -> ReceiverFFI<'a, CompilerStatistics> {
     let receiver =
-        compiling_receiver(&*&ARCHITECTURE, REWRITE_RULES.as_slice(), settings).map(|res| {
-            let graph = res.output.borrow_graph();
-            CompilerStatistics {
-                egraph_classes: graph.number_of_classes() as u64,
-                egraph_nodes: graph.total_number_of_nodes() as u64,
-                egraph_size: graph.total_size() as u64,
-                instruction_count: res.output.borrow_program().instructions.len() as u64,
-                t_runner: res.t_runner as u64,
-                t_extractor: res.t_extractor as u64,
-                t_compiler: res.t_compiler as u64,
-            }
+        compiling_receiver(&ARCHITECTURE, REWRITE_RULES.as_slice(), settings).map(|res| {
+            let statistics = CompilerStatistics::from_result(&res);
+            res.output.ntk.send(receiver.with_input());
+            statistics
         });
-    MigReceiverFFI::new(receiver)
+    ReceiverFFI::new(receiver)
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn ambit_compile_ffi(
+    settings: CompilerSettings,
+) -> ReceiverFFI<'static, CompilerStatistics> {
+    let receiver = compiling_receiver(&ARCHITECTURE, REWRITE_RULES.as_slice(), settings)
+        .map(|res| CompilerStatistics::from_result(&res));
+    ReceiverFFI::new(receiver)
+}
+
+impl CompilerStatistics {
+    fn from_result(res: &CompilingReceiverResult) -> Self {
+        let graph = &res.output.graph;
+        CompilerStatistics {
+            egraph_classes: graph.number_of_classes() as u64,
+            egraph_nodes: graph.total_number_of_nodes() as u64,
+            egraph_size: graph.total_size() as u64,
+            instruction_count: res.output.program.instructions.len() as u64,
+            t_runner: res.t_runner as u64,
+            t_extractor: res.t_extractor as u64,
+            t_compiler: res.t_compiler as u64,
+        }
+    }
 }
