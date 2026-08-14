@@ -9,7 +9,11 @@ pub mod untyped_ntk;
 mod utils;
 pub mod validation;
 
-use std::{ffi::c_double, rc::Rc, time::Instant};
+use std::{
+    ffi::{CString, c_char, c_double, c_void},
+    rc::Rc,
+    time::Instant,
+};
 
 use derive_more::Deref;
 pub use eggmock;
@@ -26,6 +30,7 @@ use crate::{
     copy::CopyGraph,
     cost::{Cost, OperationCost},
     egraph::{RewritingStatistics, RewritingStrategy, rewriting_receiver},
+    program::state::Program,
     untyped_ntk::UntypedNetwork,
     validation::rebuild_network,
 };
@@ -47,6 +52,217 @@ pub struct CompilerStatistics {
     pub num_cells: u64,
     pub num_instr: u64,
     pub validation_success: bool,
+}
+
+/// A cell, identified by its index into [`Architecture::types`] and its index
+/// within that cell type. Mirrors the `cell_type_idx` convention already used by
+/// [`InputHint`] / [`OutputHint`]: index 0 is always the constant cell type,
+/// followed by the architecture's cell types **in alphabetical order by name**
+/// (the generated cell-type enum is built from a `BTreeMap`). For SIMDRAM and
+/// Ambit that is 0=bool, 1=D, 2=DCC, 3=T. Prefer resolving cells through
+/// [`FfiProgram::cell_type_names`] rather than hard-coding these indices.
+///
+/// For the constant cell type, `cell_index` is the constant's value
+/// (0=false, 1=true).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct FfiCell {
+    pub cell_type_idx: u32,
+    pub cell_index: u32,
+}
+
+/// A cell together with the polarity it is read/written with. `inverted` is a
+/// `u32` rather than a `bool` so the struct has no padding on any target.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct FfiOperand {
+    pub cell: FfiCell,
+    pub inverted: u32,
+}
+
+/// One emitted instruction. `opcode_id` is [`InstructionType::id`], stable for a
+/// given architecture; `opcode_name` is the same instruction's name ("TRA", "RC",
+/// "RC_INV", ...) as a NUL-terminated string. Both are provided so consumers can
+/// dispatch on the id and still produce readable diagnostics. All pointers are
+/// owned by the [`FfiProgram`] that produced them.
+#[repr(C)]
+pub struct FfiInstruction {
+    pub opcode_id: u32,
+    pub opcode_name: *const c_char,
+    pub inputs: *const FfiCell,
+    pub num_inputs: u64,
+    pub outputs: *const FfiOperand,
+    pub num_outputs: u64,
+}
+
+/// The compiled program, flattened to a single instruction stream in emission
+/// order. `input_cells` / `output_cells` record which cell each network input was
+/// read from and each network output ended up in, indexed by the network's own
+/// input/output order — code generation needs both to wire the template up to
+/// real DRAM rows.
+///
+/// Fill by passing a pointer to one of these as `CompilerSettings::program_out`;
+/// release with `lime_free_program`.
+#[repr(C)]
+pub struct FfiProgram {
+    pub instructions: *const FfiInstruction,
+    pub num_instructions: u64,
+    pub input_cells: *const FfiCell,
+    pub num_input_cells: u64,
+    pub output_cells: *const FfiCell,
+    pub num_output_cells: u64,
+    /// Names of the architecture's cell types ("Constant", "T", "DCC", "D", ...),
+    /// indexed by `FfiCell::cell_type_idx`. Lets consumers map cells onto their
+    /// own row naming by name rather than by a hard-coded index.
+    pub cell_type_names: *const *const c_char,
+    pub num_cell_type_names: u64,
+    /// Opaque handle to the backing allocation; only `lime_free_program` may
+    /// interpret it.
+    pub owner: *mut c_void,
+}
+
+impl FfiProgram {
+    pub const EMPTY: Self = Self {
+        instructions: std::ptr::null(),
+        num_instructions: 0,
+        input_cells: std::ptr::null(),
+        num_input_cells: 0,
+        output_cells: std::ptr::null(),
+        num_output_cells: 0,
+        cell_type_names: std::ptr::null(),
+        num_cell_type_names: 0,
+        owner: std::ptr::null_mut(),
+    };
+}
+
+/// Backing storage for an [`FfiProgram`]. The per-instruction operand vectors and
+/// name strings are heap-allocated individually, so moving this struct into its
+/// `Box` does not invalidate the pointers stored in `instructions`.
+struct ProgramStorage {
+    instructions: Vec<FfiInstruction>,
+    // only ever read through the raw pointers held in `instructions` /
+    // `cell_type_name_ptrs`, but must stay owned here so those stay valid
+    #[allow(dead_code)]
+    input_operands: Vec<Vec<FfiCell>>,
+    #[allow(dead_code)]
+    output_operands: Vec<Vec<FfiOperand>>,
+    #[allow(dead_code)]
+    names: Vec<CString>,
+    #[allow(dead_code)]
+    cell_type_names: Vec<CString>,
+    cell_type_name_ptrs: Vec<*const c_char>,
+    input_cells: Vec<FfiCell>,
+    output_cells: Vec<FfiCell>,
+}
+
+/// Releases a program previously written to `CompilerSettings::program_out` and
+/// resets `program` to the empty state. Safe to call on an already-freed or
+/// never-filled program.
+///
+/// # Safety
+/// `program` must be null or point to an `FfiProgram` filled in by this library.
+pub unsafe fn free_program(program: *mut FfiProgram) {
+    if program.is_null() {
+        return;
+    }
+    let owner = unsafe { (*program).owner };
+    if !owner.is_null() {
+        drop(unsafe { Box::from_raw(owner as *mut ProgramStorage) });
+    }
+    unsafe { *program = FfiProgram::EMPTY };
+}
+
+fn export_program<CT: CellType>(
+    arch: &Architecture<CT>,
+    program: &Program<CT>,
+    input_cells: &[Cell<CT>],
+    output_cells: &[Cell<CT>],
+    out: *mut FfiProgram,
+) {
+    // `Architecture::types` is the same ordering the hint API indexes into, so a
+    // cell exported here can be fed straight back in as an input/output hint.
+    let type_idx = |typ: CT| -> u32 {
+        arch.types()
+            .iter()
+            .position(|t| *t == typ)
+            .expect("every cell type used by a program must belong to the architecture")
+            as u32
+    };
+    let ffi_cell = |cell: Cell<CT>| FfiCell {
+        cell_type_idx: type_idx(cell.typ()),
+        cell_index: cell.index(),
+    };
+
+    let instructions = program.instructions().collect_vec();
+    let names = instructions
+        .iter()
+        .map(|instr| {
+            CString::new(instr.typ.name.as_ref()).expect("instruction name should not contain NUL")
+        })
+        .collect_vec();
+    let input_operands = instructions
+        .iter()
+        .map(|instr| instr.inputs.iter().map(|c| ffi_cell(*c)).collect_vec())
+        .collect_vec();
+    let output_operands = instructions
+        .iter()
+        .map(|instr| {
+            instr
+                .outputs
+                .iter()
+                .map(|op| FfiOperand {
+                    cell: ffi_cell(op.cell),
+                    inverted: op.inverted as u32,
+                })
+                .collect_vec()
+        })
+        .collect_vec();
+
+    let ffi_instructions = instructions
+        .iter()
+        .enumerate()
+        .map(|(i, instr)| FfiInstruction {
+            opcode_id: instr.typ.id as u32,
+            opcode_name: names[i].as_ptr(),
+            inputs: input_operands[i].as_ptr(),
+            num_inputs: input_operands[i].len() as u64,
+            outputs: output_operands[i].as_ptr(),
+            num_outputs: output_operands[i].len() as u64,
+        })
+        .collect_vec();
+
+    let cell_type_names = arch
+        .types()
+        .iter()
+        .map(|typ| {
+            CString::new(typ.name().as_ref()).expect("cell type name should not contain NUL")
+        })
+        .collect_vec();
+    let cell_type_name_ptrs = cell_type_names.iter().map(|n| n.as_ptr()).collect_vec();
+
+    let storage = Box::new(ProgramStorage {
+        instructions: ffi_instructions,
+        input_operands,
+        output_operands,
+        names,
+        cell_type_names,
+        cell_type_name_ptrs,
+        input_cells: input_cells.iter().map(|c| ffi_cell(*c)).collect_vec(),
+        output_cells: output_cells.iter().map(|c| ffi_cell(*c)).collect_vec(),
+    });
+
+    let view = FfiProgram {
+        instructions: storage.instructions.as_ptr(),
+        num_instructions: storage.instructions.len() as u64,
+        input_cells: storage.input_cells.as_ptr(),
+        num_input_cells: storage.input_cells.len() as u64,
+        output_cells: storage.output_cells.as_ptr(),
+        num_output_cells: storage.output_cells.len() as u64,
+        cell_type_names: storage.cell_type_name_ptrs.as_ptr(),
+        num_cell_type_names: storage.cell_type_name_ptrs.len() as u64,
+        owner: Box::into_raw(storage) as *mut c_void,
+    };
+    unsafe { *out = view };
 }
 
 #[repr(C)]
@@ -77,6 +293,9 @@ pub struct CompilerSettings {
     /// number of extraction candidates evaluated by the k-best rewriting
     /// strategy (0 selects the default)
     pub num_extraction_candidates: u64,
+    /// if non-null, the winning candidate's program is written here as a
+    /// structured instruction array; release it with `lime_free_program`
+    pub program_out: *mut FfiProgram,
 }
 
 pub fn generic_compiler_entrypoint<CT: CellType, C: OperationCost<CT>>(
@@ -162,6 +381,16 @@ pub fn generic_compiler_entrypoint<CT: CellType, C: OperationCost<CT>>(
 
         eprintln!("=== output cells:");
         eprintln!("{}", result.outputs.iter().join("\n"));
+
+        if !settings.program_out.is_null() {
+            export_program(
+                &arch.arch,
+                &result.program,
+                &input_cells,
+                &result.outputs,
+                settings.program_out,
+            );
+        }
 
         let validation_success =
             match rebuild_network(&result.program, &input_cells, &result.outputs) {

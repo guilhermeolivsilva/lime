@@ -31,3 +31,6 @@ target_link_libraries(lime_ambit_benchmark PRIVATE lime_base)
 
 add_executable(lime_gp_benchmark src/gp_benchmark_main.cpp)
 target_link_libraries(lime_gp_benchmark PRIVATE lime_base)
+
+add_executable(lime_program_export src/program_export_main.cpp)
+target_link_libraries(lime_program_export PRIVATE lime_base)

@@ -1,12 +1,21 @@
 use eggmock::ReceiverFFI;
 use lime_generic::{
-    CompilerSettings, CompilerStatistics,
+    CompilerSettings, CompilerStatistics, FfiProgram, free_program,
     copy::placeholder::CellOrVar,
     cost::{Cost, EqualCosts, OperationCost},
     definitions::{Ambit, AmbitCellType, FELIX, FELIXCellType, IMPLY, PLiM, SIMDRAM},
     generic_compiler_entrypoint,
     lime_generic_def::Instruction,
 };
+
+/// Releases a program written to `CompilerSettings::program_out`.
+///
+/// # Safety
+/// `program` must be null or point to an `FfiProgram` filled in by this library.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lime_free_program(program: *mut FfiProgram) {
+    unsafe { free_program(program) }
+}
 
 #[unsafe(no_mangle)]
 pub extern "C" fn gp_compile_simdram<'a>(
