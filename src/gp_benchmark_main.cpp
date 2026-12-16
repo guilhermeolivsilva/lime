@@ -167,8 +167,10 @@ int main( int argc, char** argv )
 
   settings.rewriting_size_factor = std::stoull( rewriting_size_factor_str );
 
-  // Loop-carry convention for the full adder on SIMDRAM (cell_type_idx:
-  // 0=Constant, 1=T, 2=DCC, 3=D):
+  // Loop-carry convention for the full adder on SIMDRAM. cell_type_idx is an
+  // index into the architecture's cell type list: 0 is always the constant type,
+  // followed by the cell types in alphabetical order by name -- for SIMDRAM that
+  // is 0=bool, 1=D, 2=DCC, 3=T (note T and D are not in declaration order):
   //   carry-in  (input 2)  placed in DCC[1]        -> read in place by a TRA
   //   carry-out (output 1) pinned to DCC[1]        -> stays resident for the
   //                                                   next loop iteration
